@@ -133,6 +133,30 @@ pub struct SentEffect {
     pub tick_count: i32,
 }
 
+/// The scope of a sent boss bar: global (`/bossbar`) or tied to a level
+/// (Ender Dragon, Wither, Raid) by dimension id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentBossBarScope {
+    Global,
+    Level(String),
+}
+
+/// A boss bar as last sent to a viewer in `ClientboundBossEventPacket`, so a
+/// change becomes one packet and a vanished bar emits `BossAction::Remove`.
+#[derive(Clone, Debug)]
+pub struct SentBossBar {
+    pub id: u128,
+    pub name: horizon_core::nbt::Tag,
+    pub progress: f32,
+    /// `BossBarColor` and `BossBarOverlay` ordinals.
+    pub color: i32,
+    pub overlay: i32,
+    pub darken: bool,
+    pub music: bool,
+    pub fog: bool,
+    pub scope: SentBossBarScope,
+}
+
 /// ServerGamePacketListenerImpl.CLIENT_LOADED_TIMEOUT_TIME.
 pub const CLIENT_LOADED_TIMEOUT: u8 = 60;
 /// Ticks after a join or a respawn that a client on its loading screen hovers without floating
@@ -288,6 +312,9 @@ pub struct Guest {
     /// The properties a native mod set (`player_set_profile_property`): overrides by name over the login
     /// ones in what is published (the player list, the profile lookups), never in `properties` itself.
     pub profile_overrides: Vec<horizon_protocol::packets::login::Property>,
+    /// The name other clients' player list gives the player (`player_set_profile_name`), in place
+    /// of `name`; nothing else reads it.
+    pub profile_name: Option<String>,
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
@@ -570,6 +597,10 @@ pub struct Guest {
     /// the duration and `effects.tick_count` at the time, so a duration that
     /// only counted down is not sent again (`ServerPlayer.onEffectUpdated`).
     pub sent_effects: Vec<SentEffect>,
+    /// What the client was last told of each boss bar (`ClientboundBossEventPacket`),
+    /// keyed by bar UUID. Lives on the guest so region handoffs, splits, merges,
+    /// landings, portals, and teleports carry exact client HUD state.
+    pub sent_boss_bars: std::collections::HashMap<u128, SentBossBar>,
     /// The living vehicle whose effects the client was told (`ServerPlayer.startRiding`,
     /// `LivingEntity.sendEffectToPassengers`), and each effect as last seen there
     /// (`Hub::sync_vehicle_effects`).
@@ -935,6 +966,7 @@ impl Guest {
             name: j.name,
             properties: j.properties,
             profile_overrides: Vec::new(),
+            profile_name: None,
             entity_id,
             sender: j.sender,
             latency: j.latency,
@@ -1063,6 +1095,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
+            sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
             menu_state: 0,

@@ -43,7 +43,7 @@ struct PendingAttacker {
 }
 
 /// `LivingEntity.lastHurtByPlayer`: a reference that survives a disconnect.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlayerCredit(pub(super) u128);
 impl CombatTracker {
     /// `LivingEntity.lastHurtByPlayer`, remembered for 100 ticks (taken, as a
@@ -77,7 +77,8 @@ pub(super) struct AirMemo {
     pub(super) asked: u32,
     pub(super) built: bool,
     pub(super) lo: [i32; 3],
-    pub(super) stamps: Vec<Option<horizon_client::world::RegionStamp>>,
+    /// `World::section_stamps` of the table's box when it was built.
+    pub(super) stamps: Vec<Option<(u64, u32)>>,
     pub(super) table: horizon_core::geometry::SummedVolume,
 }
 
@@ -267,6 +268,14 @@ impl CombatTracker {
         } else {
             None
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_death_leave_for_test(&mut self, duration: i32) {
+        self.in_combat = false;
+        self.combat_start = 0;
+        self.combat_end = i64::from(duration);
+        self.death_leave_pending = true;
     }
 
     /// Whether the blast now hurting entities visits `id`: the storages are
