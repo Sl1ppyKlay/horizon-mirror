@@ -327,9 +327,9 @@ mod world_text;
 use cull::occlusion_culling_requested;
 use entity_batch::EntityBatch;
 pub use entity_batch::{
-    ADDITIVE_PARTICLE_OVERLAY, ARMOR_GLINT_ONLY_OVERLAY, BANNER_PATTERN, DISSOLVE_OVERLAY,
-    DRAGON_RAYS_OVERLAY, DYNAMIC_OPAQUE_OVERLAY, DYNAMIC_TRANSLUCENT_OVERLAY, ENERGY_SWIRL_OVERLAY,
-    FADED_GLINT_ITEM_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
+    ADDITIVE_PARTICLE_OVERLAY, ARMOR_GLINT_ONLY_OVERLAY, BANNER_PATTERN, CORE_ITEM_QUAD,
+    DISSOLVE_OVERLAY, DRAGON_RAYS_OVERLAY, DYNAMIC_OPAQUE_OVERLAY, DYNAMIC_TRANSLUCENT_OVERLAY,
+    ENERGY_SWIRL_OVERLAY, FADED_GLINT_ITEM_OVERLAY, FLUID_OVERLAY, OIT_ENTITY, SHADOW_OVERLAY,
     TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY, TERRAIN_MODEL_CUTOUT_OVERLAY, TERRAIN_MODEL_SOLID_OVERLAY,
     TERRAIN_MODEL_TRANSLUCENT_OVERLAY, TEXT_POLYGON_OFFSET_OVERLAY, TRANSLUCENT_GLINT_ITEM_OVERLAY,
     TRANSLUCENT_ITEM_OVERLAY, TRANSLUCENT_PARTICLE_OVERLAY, WATER_MASK_OVERLAY, WORLD_TEXT_OVERLAY,
@@ -757,6 +757,7 @@ pub(crate) mod core_lines;
 pub(crate) mod core_models;
 pub(crate) mod core_sky;
 pub(crate) mod core_text;
+pub(crate) mod core_water;
 mod cull;
 mod display_watch;
 mod dx12_compiler;
@@ -1134,6 +1135,15 @@ impl StaticEntityBufferPool {
     }
 }
 pub type SectionKey = (i32, i32, i32);
+/// What `Renderer::section_columns` answers with.
+pub struct SectionColumns {
+    /// The camera's column.
+    pub center: (i32, i32),
+    /// The render distance in chunks.
+    pub radius: i32,
+    /// The columns with a mesh, and whether one of their sections was in view.
+    pub meshed: crate::fast_hash::FxHashMap<(i32, i32), bool>,
+}
 /// What a section's mesh brings with it besides its quads (`Renderer::upload`): placed with
 /// the mesh.
 struct MeshFacts<'a> {
@@ -2021,6 +2031,8 @@ pub struct Renderer {
     /// The last lightmap written, RGBA rows of sky level by block level
     /// (F3+4 shows it).
     pub lightmap_pixels: [u8; 16 * 16 * 4],
+    /// The camera, render distance and view the last world draw culled sections with.
+    section_view: Option<(DVec3, i32, Frustum)>,
     /// Time the last `render` spent blocked on the GPU or the display
     /// (acquiring, presenting, offscreen pacing, the submit thread holding the queue),
     /// excluded from CPU time.
@@ -2129,6 +2141,9 @@ pub struct Renderer {
     core_models: Option<core_models::World>,
     /// The packs' `core/sky` and `core/stars`, drawn in place of the native sky and stars.
     core_sky: Option<core_sky::CoreSky>,
+    /// A pack's `core/position_tex_color` on the underwater overlay, drawn in place of the
+    /// native one.
+    core_water: Option<core_water::CoreWater>,
     /// A resource pack's `core/lightmap`, which draws the lightmap texture in place of the
     /// CPU-built vanilla formula.
     pack_lightmap: Option<core_lightmap::PackLightmap>,
@@ -5654,6 +5669,7 @@ impl Renderer {
             gpu_timer,
             gpu_times: Vec::new(),
             lightmap_pixels: [0; 16 * 16 * 4],
+            section_view: None,
             last_wait: std::time::Duration::ZERO,
             last_encode: std::time::Duration::ZERO,
             window,
@@ -5704,6 +5720,7 @@ impl Renderer {
             core_text: None,
             core_models: None,
             core_sky: None,
+            core_water: None,
             pack_lightmap: None,
             light_palettes: None,
             lightmap_from_cpu: false,
@@ -6100,6 +6117,29 @@ impl Renderer {
     pub fn set_light_palettes(&mut self, palettes: Option<Arc<dyn crate::pack_hooks::Lightmaps>>) {
         self.light_palettes = palettes;
         self.lightmap_key = None;
+    }
+    /// The resource packs' `core/position_tex_color` on the underwater overlay
+    /// (`HudAtlas::water_shader`) over `misc/underwater` of `atlas`, or the native overlay.
+    pub fn set_water_shader(
+        &mut self,
+        program: Option<&crate::core_shader::CoreProgram>,
+        atlas: &crate::hud::HudAtlas,
+    ) {
+        let sprite = "misc/underwater";
+        self.core_water = program
+            .zip(self.hud.atlas_texture.as_ref())
+            .zip(atlas.sprites.get(sprite))
+            .and_then(|((program, source), &rect)| {
+                core_water::CoreWater::new(
+                    &self.device,
+                    &self.queue,
+                    self.output.frame.overlay_format,
+                    program,
+                    source,
+                    rect,
+                    atlas.flags.get(sprite).copied().unwrap_or_default(),
+                )
+            });
     }
     /// A resource pack's `core/lightmap` (`HudAtlas::lightmap_shader`), which draws the
     /// lightmap texture in place of the CPU-built table.
@@ -9448,6 +9488,36 @@ impl Renderer {
             frame.depth_far,
         ))
     }
+    /// The section columns meshed around the camera of the last world draw, and whether one
+    /// of their sections was in its view (`DebugEntryChunkSectionStatus`).
+    pub fn section_columns(&self) -> Option<SectionColumns> {
+        let (camera, radius, view) = &self.section_view?;
+        let column = |k: &SectionKey| (k.0, k.2);
+        let mut meshed: crate::fast_hash::FxHashMap<(i32, i32), bool> = self
+            .sections
+            .iter()
+            .map(|(key, ..)| (column(&key), false))
+            .collect();
+        let mut visible = Vec::new();
+        let reachable = self.occlusion.reach().is_some();
+        self.sections.visible(
+            *camera,
+            *radius,
+            view,
+            |k| !reachable || self.occlusion.contains(k),
+            |_, _| false,
+            &mut visible,
+        );
+        meshed.extend(visible.iter().map(|v| (column(&v.key), true)));
+        Some(SectionColumns {
+            center: (
+                (camera.x.floor() as i32) >> 4,
+                (camera.z.floor() as i32) >> 4,
+            ),
+            radius: *radius,
+            meshed,
+        })
+    }
     /// The frusta `render` will cull with from `camera`, for culling geometry built before the
     /// frame (entities, block entities) the same way: the camera's and this frame's world
     /// views', which it asks the mods for (once a frame, `view_sections`).
@@ -10927,6 +10997,7 @@ impl Renderer {
         let leaving = &self.lod_leaving_scratch;
         let mut visible = std::mem::take(&mut self.visible);
         visible.clear();
+        self.section_view = (!frame.title).then_some((camera, radius, view));
         crate::spans::time("visibility", || {
             // The ordinary CPU walk can carry its candidates between frames. A mirror,
             // world warp, far terrain or a marked-only GPU walk needs its own tests.
@@ -10976,7 +11047,7 @@ impl Renderer {
             visible.clear();
         } else if !self.lod_tracker.waiting_for_batch(&self.lods) {
             self.lods.visible(camera, &view, now, &mut visible_lods);
-            visible_lods.sort_unstable_by_key(|v| (v.distance, v.key));
+            resident::sort_by_distance(&mut visible_lods, |v| v.distance, |v| v.key);
         }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
@@ -11034,11 +11105,10 @@ impl Renderer {
                 self.sort_unseen(&mut encoder, v.slot, v.key, camera);
             }
             // Far tiles cast within the shadow camera's box (the pack's map distance).
-            shadow_lods.extend(
-                self.lods
-                    .iter()
-                    .filter_map(|(&key, tile)| tile.shadow_caster(key, camera, &light, now)),
-            );
+            shadow_lods.extend(self.lods.places().filter_map(|(at, &key, tile)| {
+                let caster = tile.shadow_caster(key, camera, &light, now)?;
+                Some(lod::Visible { at, ..caster })
+            }));
             shadow_lods.sort_unstable_by_key(|v| v.key);
         }
         crate::spans::time("world view visibility", || {
@@ -11087,13 +11157,12 @@ impl Renderer {
                         }
                     }
                     for v in visible_lods.iter().chain(shadow_lods.iter()) {
-                        if let Some(tile) = self.lods.get(&v.key) {
-                            for &layer in &*tile.drawn().animated_layers {
-                                let layer = layer as usize;
-                                self.active_animated_layers[layer / u64::BITS as usize] |=
-                                    1_u64 << (layer % u64::BITS as usize);
-                            }
-                            for &layer in &*tile.mesh.animated_layers {
+                        let tile = self.lods.listed(v);
+                        // The mesh coming in too, while a stand-in is drawn in its place.
+                        let (drawn, mesh) = (tile.drawn(), &*tile.mesh);
+                        let next = (!std::ptr::eq(drawn, mesh)).then_some(mesh);
+                        for s in std::iter::once(drawn).chain(next) {
+                            for &layer in &*s.animated_layers {
                                 let layer = layer as usize;
                                 self.active_animated_layers[layer / u64::BITS as usize] |=
                                     1_u64 << (layer % u64::BITS as usize);
@@ -11457,7 +11526,7 @@ impl Renderer {
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
         for (i, v) in visible_lods.iter().enumerate() {
-            let tile = &self.lods[&v.key];
+            let tile = self.lods.listed(v);
             let s = tile.drawn();
             let index = visible.len() + i;
             let tested = cull.as_ref().and(tile.cull_bounds(v.fade));
@@ -11675,8 +11744,7 @@ impl Renderer {
         let section_translucent = self.translucent_draws.len();
         for (i, v) in visible_lods.iter().enumerate() {
             let instance = visible.len() + i;
-            let tile = self.lods.get_mut(&v.key).expect("visible resident tile");
-            let s = tile.drawn_mut();
+            let s = self.lods.listed_mut(v).drawn_mut();
             if s.translucent == 0 {
                 continue;
             }
@@ -11753,19 +11821,9 @@ impl Renderer {
             // front together, a far tile's water under a near chunk's (one fading in, or brought
             // into view by a longer render distance) blended twice and looked opaque. The cost: far
             // water just behind near water shows no surface of its own there.
-            let tier = |instance: usize| match instance.checked_sub(visible.len()) {
-                None => 0,
-                Some(tile) if visible_lods[tile].old => 2,
-                Some(_) => 1,
-            };
-            self.translucent_draws
-                .sort_unstable_by_key(|&(distance, instance, ..)| {
-                    (
-                        tier(instance),
-                        std::cmp::Reverse(distance),
-                        std::cmp::Reverse(instance),
-                    )
-                });
+            // Sections are back to front already.
+            let tiles = &mut self.translucent_draws[section_translucent..];
+            lod::water_order(tiles, |instance| visible_lods[instance - visible.len()].old);
         }
         for &(_, _, draw, pages) in &self.translucent_draws {
             self.draws.push(draw);
@@ -11834,7 +11892,7 @@ impl Renderer {
                 }
             }
             for (j, v) in shadow_lods.iter().enumerate() {
-                let s = self.lods[&v.key].drawn();
+                let s = self.lods.listed(v).drawn();
                 let instance = (shadow_lod_base + j) as u32;
                 let height = glam::Vec3::from(v.origin).dot(view.light);
                 let depth = f64::from(top - height).max(0.0);
@@ -12605,6 +12663,7 @@ impl Renderer {
             );
             models.prepare(
                 &self.queue,
+                &mut encoder,
                 &uniforms,
                 skin,
                 posed,
@@ -13088,6 +13147,19 @@ impl Renderer {
                 0,
                 bytemuck::cast_slice(vertices),
             );
+            // The underwater overlay through the pack's `core/position_tex_color`, under
+            // `render3dHud`'s projection.
+            if let Some(water) = &self.core_water
+                && let Some(quad) = frame.screen.iter().find(|q| q.water)
+            {
+                water.write(
+                    &self.queue,
+                    quad,
+                    pack.globals,
+                    hand_projection,
+                    (fog_color, pack.fog),
+                );
+            }
         }
         self.hud.prepare(
             &self.device,
@@ -13207,11 +13279,11 @@ impl Renderer {
                                 ))
                             })
                             .chain(visible_lods.iter().filter_map(|v| {
-                                let id = lods[&v.key].drawn().flat_id?;
+                                let id = lods.listed(v).drawn().flat_id?;
                                 Some((id, lod::instance(v.origin, v.fade)))
                             }))
                             .chain(shadow_lods.iter().filter_map(|v| {
-                                let id = lods[&v.key].drawn().flat_id?;
+                                let id = lods.listed(v).drawn().flat_id?;
                                 Some((id, lod::instance(v.origin, v.fade)))
                             })),
                         |page| sorted.buffer(page).clone(),
@@ -16753,6 +16825,14 @@ impl Renderer {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_vertex_buffer(0, self.screen_buffer.slice(..));
             for (i, quad) in frame.screen.iter().enumerate() {
+                if quad.water
+                    && let Some(water) = &self.core_water
+                {
+                    water.draw(&mut pass);
+                    pass.set_bind_group(0, &self.entity_group, &[]);
+                    pass.set_vertex_buffer(0, self.screen_buffer.slice(..));
+                    continue;
+                }
                 let blend = match quad.blend {
                     crate::screen_effects::Blend::Alpha => 0,
                     crate::screen_effects::Blend::Vignette => 4,
