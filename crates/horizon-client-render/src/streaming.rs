@@ -330,6 +330,8 @@ struct MeshSettings {
     translucent_layers: Arc<[bool]>,
     block_layers: Arc<crate::mesher::BlockLayerTable>,
     leaf_culling: LeafCullingMode,
+    /// Meshed with less detail ([`DistantDetail`]).
+    distant: bool,
 }
 enum Job {
     /// A chunk to read or generate, and the [`Tenure::since`] it is read under.
@@ -1443,6 +1445,8 @@ pub struct Streaming {
     pub block_layers: Arc<crate::mesher::BlockLayerTable>,
     /// What the mesher does with leaf faces inside a canopy (`LeafCullingMode`).
     pub leaf_culling: LeafCullingMode,
+    /// The Simple Distant Chunks setting and the columns it applies to.
+    pub distant_detail: DistantDetail,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
     /// Applied edits by sequence, replayed onto light jobs snapshotted before them.
@@ -2080,6 +2084,7 @@ pub struct WorkerContext {
 }
 mod alias_lod;
 mod bounded;
+mod distant_detail;
 mod dynamic_emission;
 mod queue_census;
 pub use queue_census::QueueCensus;
@@ -2091,6 +2096,7 @@ mod regenerate;
 mod relight_now;
 mod viewed_meshing;
 use bounded::nearest_first;
+use distant_detail::DistantDetail;
 use dynamic_emission::light_region_ready;
 use forced_cover::ForcedCover;
 pub use immediate_mesh::IMMEDIATE_MESH_LIMIT;
@@ -2272,6 +2278,7 @@ impl Streaming {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            distant_detail: DistantDetail::default(),
             light_tables,
             light_log: Vec::new(),
             light_edit_sequence: 0,
@@ -2332,6 +2339,10 @@ impl Streaming {
         self.own_changes += u64::from(self.own.is_some() != own.is_some());
         self.own = own;
     }
+    /// Columns left [`Streaming::lent`]: they may be wanted here again.
+    pub fn rescan_generation(&mut self) {
+        self.generation_scan.invalidate();
+    }
     /// Another streamer for the same terrain, for a part of the level that ticks on a thread of its own (a
     /// resident region): it generates, saves and lights with the same generator and save folder and takes its
     /// jobs from the same worker pool, with the settings this one has. It holds nothing and has no area yet.
@@ -2347,6 +2358,7 @@ impl Streaming {
         s.cutout_leaves = self.cutout_leaves;
         s.opaque_ice = self.opaque_ice;
         s.leaf_culling = self.leaf_culling;
+        s.distant_detail.from = self.distant_detail.from;
         s.mesh = self.mesh;
         s.remote = self.remote;
         // A region's streamer keeps its columns by the level's alias, as this one does.
@@ -3766,6 +3778,8 @@ impl Streaming {
             }
         }
         hz_laps.lap("st_waiting");
+        self.distant_detail
+            .requeue_near(self.center, &self.alias, world);
         // Nearest first, and only as many sections as the workers can chew.
         // Every ready column used to be submitted at once, so at a wide
         // render distance the queue — and `meshing`, and each job's 3x3
@@ -3887,6 +3901,13 @@ impl Streaming {
                 &mut batch,
             );
             self.meshed_total += resolved as u64;
+            for job in &mut batch {
+                if let Job::Mesh(x, _, z, .., settings) = &mut job.job {
+                    settings.distant =
+                        self.distant_detail
+                            .assign(self.center, &self.alias, (*x, *z));
+                }
+            }
             if !batch.is_empty() {
                 self.shared.queue.lock().unwrap().extend(batch.drain(..));
             }
@@ -4242,7 +4263,7 @@ impl Streaming {
         deadline: std::time::Instant,
     ) -> SaveStep {
         if !wait {
-            let written: Vec<(i32, i32)> = self.written.drain().collect();
+            let written = take_free(&mut self.written, &self.protos);
             return SaveStep::Protos(self.checkout_protos(written));
         }
         while self.save_waits() {
@@ -4277,7 +4298,7 @@ impl Streaming {
                 None => {}
             }
         }
-        let written: Vec<_> = self.written.drain().collect();
+        let written = take_free(&mut self.written, &self.protos);
         SaveStep::Protos(self.checkout_protos(written))
     }
 
@@ -4339,7 +4360,7 @@ impl Streaming {
         if self.save_waits() {
             return SaveStep::Pending;
         }
-        let written: Vec<_> = self.written.drain().collect();
+        let written = take_free(&mut self.written, &self.protos);
         SaveStep::Protos(self.checkout_protos(written))
     }
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
@@ -6051,6 +6072,20 @@ fn drop_unsaved_protos(
     to_save
 }
 
+/// Takes the marks of the written proto chunks a save can check out now. One that a job holds
+/// (`None`) keeps its mark for the next save: a light view gives its chunk back without marking
+/// it, so a mark taken here would be lost, and the chunk dropped unsaved with what its neighbours'
+/// decoration put into it.
+fn take_free(
+    written: &mut FxHashSet<(i32, i32)>,
+    protos: &FxHashMap<(i32, i32), Option<Proto>>,
+) -> Vec<(i32, i32)> {
+    let (held, free): (Vec<_>, Vec<_>) =
+        (written.drain()).partition(|key| matches!(protos.get(key), Some(None)));
+    written.extend(held);
+    free
+}
+
 /// Take save ownership before dispatch, so no generation job can mutate the view.
 fn checkout_protos(
     protos: &mut FxHashMap<(i32, i32), Option<Proto>>,
@@ -6069,6 +6104,28 @@ fn checkout_protos(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save while a light view holds a written proto chunk leaves that chunk out and keeps its
+    /// mark, so the save after the chunk is back has it; marks of chunks that are gone go.
+    #[test]
+    fn a_save_keeps_the_mark_of_a_proto_chunk_a_job_holds() {
+        let proto = || Some(Box::new(()) as Proto);
+        let mut protos: FxHashMap<(i32, i32), Option<Proto>> =
+            FxHashMap::from_iter([((0, 0), proto()), ((1, 0), None)]);
+        let mut written = FxHashSet::from_iter([(0, 0), (1, 0), (9, 9)]);
+        let mut views = FxHashMap::default();
+        let mut save = |written: &mut _, protos: &mut _| -> Vec<(i32, i32)> {
+            let free = take_free(written, protos);
+            let saved = checkout_protos(protos, &mut views, free);
+            saved.into_iter().map(|save| save.pos).collect()
+        };
+        assert_eq!(save(&mut written, &mut protos), [(0, 0)]);
+        assert_eq!(written, FxHashSet::from_iter([(1, 0)]));
+        // The light view's chunk is back as it was (`receive_light_view`).
+        protos.insert((1, 0), proto());
+        assert_eq!(save(&mut written, &mut protos), [(1, 0)]);
+        assert!(written.is_empty());
+    }
 
     /// The queue hands out the wanted chunks in the order the full sort did
     /// (every chunk measured, sorted by distance, the new ones ranked in that
@@ -7539,6 +7596,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            distant: false,
         };
         let mut meshed = FxHashSet::default();
         let mut meshing = FxHashMap::default();
@@ -7702,6 +7760,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            distant: false,
         }
     }
 

@@ -1098,6 +1098,10 @@ impl Game<'_> {
         if let Some(old) = self.mobs.iter_mut().find(|m| m.id == from.id) {
             old.removed = true;
         }
+        // The join succeeded: the replacement carries the portal cooldown
+        // (copied in `transfer_conversion_identity`), so the source's
+        // id-keyed entry goes now.
+        self.portals.entities.remove(&from.id);
         Some(id)
     }
     /// Default position for a summon command (3 blocks in front of the player).
@@ -2133,6 +2137,9 @@ impl Game<'_> {
                         child_name = Some(name);
                     }
                     let child_id = child.id;
+                    // `SPLIT_ON_DEATH`'s convertCommon: each child keeps the
+                    // parent's portal cooldown.
+                    self.copy_portal_cooldown(dying.id, child_id);
                     self.mobs.push(child);
                     self.native_mobs_joined(self.mobs.len() - 1, false);
                     // A mod canceling the join takes the child back out and
@@ -2144,6 +2151,9 @@ impl Game<'_> {
                         self.score.board.remove_from_team(&name);
                     }
                 }
+                // The children carry the parent's cooldown now; its own
+                // portal entry goes with the parent.
+                self.portals.entities.remove(&dying.id);
             }
         }
     }
@@ -4075,11 +4085,38 @@ impl Game<'_> {
                     self.level_event_at(2001, pos, old.0 as i32);
                     if drop {
                         let entity = by.or(breaker);
-                        let mut drops = self.roll_block_loot(pos, old, entity, Default::default());
+                        // `Level.destroyBlock` hands `dropResources` the block
+                        // entity: its drop copies from it (a shulker box's
+                        // contents, a name, a banner's layers, a pot's sherds).
+                        let key = (pos[0], pos[1], pos[2]);
+                        // `ShulkerBoxBlock.getDrops` unpacks a loot-table box;
+                        // other containers unpack as they spill.
+                        if self.res.behaviours().is_shulker_box(old) {
+                            self.unpack_loot(
+                                crate::game::container_loot::LootTarget::Block(key),
+                                None,
+                            );
+                        }
+                        if let Some(block_entity) = self.world.block_entities.get(&key).cloned() {
+                            let name = self.res.facts().get(old).name.clone();
+                            self.pending
+                                .record_from(&self.world, pos, &block_entity, &name);
+                        } else if let Some(tag) =
+                            crate::game::spill::saved_entity(&self.world, pos)
+                        {
+                            self.pending.record_saved(pos, &tag);
+                        }
+                        let dynamic = self.pending.dynamic(pos, &self.items().component_defaults);
+                        let roll = horizon_client::items::BlockLootRoll {
+                            dynamic: &dynamic,
+                            ..Default::default()
+                        };
+                        let mut drops = self.roll_block_loot(pos, old, entity, roll);
                         self.native_block_loot(pos, old, None, None, None, &mut drops);
                         let dropped = self.entity_block_dropped(pos, old, entity, drops);
                         let canceled = dropped.canceled;
                         self.spawn_block_drops(pos, dropped);
+                        self.pending.clear(pos);
                         // InfestedBlock.spawnAfterBreak runs after the drops,
                         // unless BlockDropsEvent canceled it.
                         if !canceled
@@ -5049,11 +5086,9 @@ impl Game<'_> {
         let rocket = std::mem::take(&mut self.combat.rocket_hit);
         let pierce = std::mem::take(&mut self.combat.piercing_hit);
         let melee = self.combat.melee_mob.take();
-        // ServerPlayer.canHarmPlayer refused another player's projectile.
-        if self.abilities_refuse_hit(damage_type) || self.combat.refuse_player_hit {
-            self.combat.forget_noted(false);
-            return false;
-        }
+        // `Player.hurtServer`'s abilities or `ServerPlayer.canHarmPlayer` refuse the hit, both only
+        // after `isInvulnerableTo` was asked: the hit runs up to there.
+        let refused = self.abilities_refuse_hit(damage_type) || self.combat.refuse_player_hit;
         // A projectile entity dealt it: `#is_projectile`, or a firework
         // rocket (its `fireworks` type is not in the tag).
         let projectile = rocket
@@ -5200,7 +5235,7 @@ impl Game<'_> {
         // The view is stashed for `record_combat` to fire when the hurt's
         // Criterion event drains: environmental hurts fire from there too,
         // and no hurt fires twice.
-        self.combat.forget_noted(outcome.canceled);
+        self.combat.forget_noted(outcome.canceled || refused);
         if outcome.hurt || outcome.sound {
             let source = attacker
                 .or(owner)
@@ -5657,7 +5692,15 @@ impl Game<'_> {
                         near.extend_from_slice(&winds);
                     }
                     let (keep, hit) = if p.arrow.is_some() {
-                        horizon_client::arrows::tick(p, &scene, &near)
+                        // The owner's root-vehicle tree: until the arrow has
+                        // left it none of it can be hit, and the tree is only
+                        // gathered while that is still to decide.
+                        if p.left_owner || !horizon_client::arrows::reads_targets(p) {
+                            horizon_client::arrows::tick_tree(p, &scene, &near, &[], &[])
+                        } else {
+                            let (who, boxes) = self.thrown_ridden(p.collision_owner(), &near);
+                            horizon_client::arrows::tick_tree(p, &scene, &near, &who, &boxes)
+                        }
                     } else {
                         if cache.free_stands {
                             self.drop_no_physics_stands(&p.kind, &mut near);
@@ -6139,10 +6182,7 @@ impl Game<'_> {
         let weapon = match p.kind {
             ProjectileKind::Trident { .. } if matches!(who, Who::Mob(_)) => None,
             ProjectileKind::Trident { .. } => p.arrow.as_ref().map(|a| a.pickup_item.clone()),
-            _ => p
-                .arrow
-                .as_ref()
-                .and_then(|a| a.fired_from_weapon.clone()),
+            _ => p.arrow.as_ref().and_then(|a| a.fired_from_weapon.clone()),
         };
         if let Some(weapon) = weapon {
             self.projectile_weapon_post_attack(p.owner, &weapon, who, direct, damage_type);
@@ -6454,12 +6494,7 @@ impl Game<'_> {
                 guest,
             } => {
                 self.hit_block_enchantment_effects(
-                    &weapon,
-                    pos,
-                    location,
-                    projectile,
-                    owner,
-                    guest,
+                    &weapon, pos, location, projectile, owner, guest,
                 );
             }
             ArrowEvent::SplashEvent => {
@@ -6769,7 +6804,7 @@ impl Game<'_> {
         if let Hit::Entity {
             who: Who::Mob(id), ..
         } = hit
-            && id >= super::dragon::SPECIAL
+            && (self.hit_dragon_part(id).is_some() || id >= super::dragon::CRYSTAL_IDS)
             && !matches!(
                 p.kind,
                 ProjectileKind::WitherSkull { .. } | ProjectileKind::DragonFireball
@@ -7059,7 +7094,8 @@ impl Game<'_> {
                         // AbstractArrow.onHitEntity: a hit that hurt leaves a
                         // non-piercing arrow stuck in the body, as it does a
                         // player's.
-                        if hurt && p.arrow.as_ref().is_some_and(|a| (a.pierce as i8) <= 0)
+                        if hurt
+                            && p.arrow.as_ref().is_some_and(|a| (a.pierce as i8) <= 0)
                             && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
                         {
                             m.extra.stuck.add_arrow();
@@ -9821,8 +9857,8 @@ impl Game<'_> {
             if worn_first {
                 self.mob_block_geometry(mob, camera, alpha, packed, None, out);
             }
-            // Other players on a server: PlayerRenderer's HumanoidArmorLayer.
-            let armor = if is_player {
+            // Other players and mannequins on a server: AvatarRenderer's HumanoidArmorLayer.
+            let armor = if horizon_client::mobs::render::avatar(mob) {
                 self.worn_armor_layers(mob)
             } else {
                 Vec::new()
@@ -12363,6 +12399,9 @@ mod cat_gift_loot_tests {
 
 #[cfg(test)]
 mod armor_destroy_tests;
+
+#[cfg(test)]
+mod mob_break_tests;
 
 #[cfg(test)]
 mod conversion_tag_tests {
