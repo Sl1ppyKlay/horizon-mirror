@@ -53,6 +53,12 @@ pub(super) struct Bolt {
     /// the host, `Some(Some(conn))` for a guest.
     pub cause: Option<Option<u32>>,
 }
+fn bolt_instance(b: &Bolt) -> horizon_client::gfx::lightning::Bolt {
+    horizon_client::gfx::lightning::Bolt {
+        at: b.at,
+        seed: b.seed,
+    }
+}
 /// The box `LightningBolt.tick` collects the `LightningStrikeTrigger` bystanders from: 15 blocks
 /// around the bolt, 15 down and `6 + 15` up.
 fn in_viewer_box(bolt: [f64; 3], p: [f64; 3]) -> bool {
@@ -192,17 +198,13 @@ impl Game<'_> {
             self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
                 .effective,
         );
-        let below = &self
-            .res
-            .facts()
-            .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
-            .name;
+        let below = self.world.block(pos[0], pos[1] - 1, pos[2]);
         let trap = self
             .ui
             .rules
             .bool_at(horizon_client::gamerules::vanilla::SPAWN_MOBS)
             && self.world.random.next_double() < difficulty * 0.01
-            && !below.ends_with("lightning_rod");
+            && !self.in_lightning_rods_tag(below);
         if !self.lightning_strike_allowed(None, pos, "weather") {
             return;
         }
@@ -234,14 +236,27 @@ impl Game<'_> {
             self.bolts.extend(fresh);
         }
     }
+    /// Whether `state` belongs to the world's `#minecraft:lightning_rods`, data packs
+    /// included (`BlockTags.LIGHTNING_RODS` for skeleton traps, `channeling.json` for
+    /// trident channeling).
+    pub(in crate::game) fn in_lightning_rods_tag(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> bool {
+        self.items()
+            .block_tags
+            .get("minecraft:lightning_rods")
+            .is_some_and(|rods| rods.contains(&*self.res.facts().get(state).name))
+    }
     /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
-    /// lightning rod points of interest within 128 blocks of `center` whose
-    /// block is the top (`WORLD_SURFACE`) of its column; the strike lands one
-    /// above it. Horizon keeps no point-of-interest index, so this scans the
-    /// loaded chunks the way `/locate poi` does.
+    /// lightning rod points of interest (`saved_poi`, covering vanilla rods and mod POI
+    /// extensions) within 128 blocks of `center` whose block is the top (`WORLD_SURFACE`)
+    /// of its column; the strike lands one above it. Horizon keeps no point-of-interest
+    /// index, so this scans the loaded chunks the way `/locate poi` does.
     fn find_lightning_rod(&self, center: [i32; 3]) -> Option<[i32; 3]> {
         const RANGE: i32 = 128;
         let facts = self.res.facts();
+        let registry = self.pack.assets.registry;
         let mut is_rod: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         let mut best: Option<(i64, [i32; 3])> = None;
         let (cx0, cz0) = ((center[0] - RANGE) >> 4, (center[2] - RANGE) >> 4);
@@ -254,10 +269,12 @@ impl Game<'_> {
                 for (i, section) in chunk.sections.iter().enumerate() {
                     let mut rod = |state: u32| {
                         *is_rod.entry(state).or_insert_with(|| {
-                            facts
-                                .get(horizon_world::registry::BlockStateId(state))
-                                .name
-                                .ends_with("lightning_rod")
+                            registry
+                                .state(horizon_world::registry::BlockStateId(state))
+                                .is_some_and(|s| {
+                                    horizon_world::poi::saved_poi(s)
+                                        == Some(horizon_world::poi::PoiType::LightningRod)
+                                })
                         })
                     };
                     if !section.blocks.maybe_has(&mut rod) {
@@ -526,7 +543,12 @@ impl Game<'_> {
             at[2].floor() as i32,
         ];
         let state = self.world.block(p[0], p[1], p[2]);
-        if !self.res.facts().get(state).name.ends_with("lightning_rod") {
+        if !self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::LightningRod)
+        {
             return;
         }
         let registry = self.pack.assets.registry;
@@ -925,18 +947,50 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
     ) -> Vec<horizon_client::gfx::lightning::Bolt> {
+        self.bolts_in_range(camera).map(bolt_instance).collect()
+    }
+
+    /// The bolts this frame draws: [`Self::bolt_instances`] but for those a mod hid.
+    pub(super) fn drawn_bolts(
+        &self,
+        camera: glam::DVec3,
+    ) -> Vec<horizon_client::gfx::lightning::Bolt> {
+        self.bolts_in_range(camera)
+            .filter(|b| !self.render_canceled(b.id))
+            .map(bolt_instance)
+            .collect()
+    }
+
+    fn bolts_in_range(&self, camera: glam::DVec3) -> impl Iterator<Item = &Bolt> {
         let range = 64.0 * self.view_scale();
         self.bolts
             .iter()
-            .filter(|b| {
-                let at = glam::DVec3::new(b.at[0], b.at[1], b.at[2]);
-                at.distance_squared(camera) < range * range
-            })
-            .map(|b| horizon_client::gfx::lightning::Bolt {
-                at: b.at,
-                seed: b.seed,
-            })
-            .collect()
+            .filter(move |b| glam::DVec3::from(b.at).distance_squared(camera) < range * range)
+    }
+
+    /// The mods' render hooks of each bolt. Bolts have a pass of their own, so this runs with the
+    /// frame's other entities, whose geometry what a mod draws joins.
+    pub(super) fn bolt_render_hooks(
+        &self,
+        camera: glam::DVec3,
+        partial: f32,
+        out: &mut Vec<horizon_client::mesher::Vertex>,
+    ) {
+        for b in self.bolts_in_range(camera) {
+            if self.mod_entity_pre(camera, out, || {
+                let at = b.at.into();
+                super::native_thing_draw::Thing::new(
+                    b.id,
+                    "minecraft:lightning_bolt",
+                    partial,
+                    at,
+                    at,
+                )
+                .lit(horizon_client::block_entity_render::vertex_light(0xFF))
+            }) {
+                self.mod_entity_post(camera, out);
+            }
+        }
     }
 }
 

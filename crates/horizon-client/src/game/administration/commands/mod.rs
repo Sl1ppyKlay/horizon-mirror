@@ -40,7 +40,7 @@ mod summon;
 mod targets;
 #[cfg(test)]
 mod team_chat_tests;
-mod terrain_cmds;
+pub(in crate::game) mod terrain_cmds;
 mod test_locate;
 mod test_runs;
 mod text_commands;
@@ -1151,6 +1151,9 @@ impl Game<'_> {
     }
     // ---- dispatch -------------------------------------------------------
 
+    /// `inline(never)`: the match's frame is tens of kilobytes, too big to be part of a
+    /// recursion (`run_leaf` calls `function` without it).
+    #[inline(never)]
     fn execute_command(&mut self, id: &str, ctx: &Context) -> R<i32> {
         match id {
             "native_mod_command" => self.run_native_command(ctx.clone()),
@@ -4960,7 +4963,7 @@ mod query_feedback_tests {
             "gamerule keep_inventory",
             "difficulty",
             "list",
-            "help seed",
+            "help kill",
         ];
         // A function's source (silent, like `run_command_quietly`) is told nothing.
         for command in queries {

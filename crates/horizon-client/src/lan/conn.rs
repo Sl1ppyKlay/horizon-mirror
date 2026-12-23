@@ -594,6 +594,8 @@ pub struct PlayerSender {
     /// The `horizon:menu_extra` payload layout the client reads: its revision answer,
     /// 0 for one that did not answer (the legacy layout, a menu of a block only).
     pub menu_extra_rev: u8,
+    /// The chunks its client keeps (`chunk_ref`); none when it is sent every chunk in full.
+    pub chunk_holds: Option<Arc<super::chunk_ref::Holds>>,
     /// The play packets sent and received, by id, while a mod counts them; shared with the
     /// connection's network thread, which counts what it receives.
     pub packet_counts: Arc<super::packet_counts::PacketCounts>,
@@ -704,6 +706,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
@@ -751,6 +754,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
@@ -792,6 +796,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,
@@ -2645,6 +2650,11 @@ fn configure(
         )?;
         c.ask_viewed_levels().map_err(e)?;
         c.ask_menu_extra_rev().map_err(e)?;
+        if !c.is_memory()
+            && let Some(world) = shared.chunk_refs.world(uuid)
+        {
+            c.ask_chunk_ref(world).map_err(e)?;
+        }
     }
     // And how far it samples far terrain for it (crate::lod_net).
     if brand == "horizon" && shared.config.lod_distance > 0 {
@@ -2668,15 +2678,18 @@ fn configure(
         );
         return Ok(None);
     }
-    // Custom component and statistic IDs need Horizon's registry check.
+    // Custom component, statistic and potion IDs need Horizon's registry check.
     // Operators may require Horizon clients without either extension.
     if brand != "horizon"
-        && (shared.config.horizon_clients_only || crate::content_identity::requires_horizon())
+        && (shared.config.horizon_clients_only
+            // A mod registered items, blocks, effects or other content.
+            || sync.content_identity.is_some()
+            || crate::content_identity::requires_horizon())
     {
         let text = if shared.config.horizon_clients_only {
             super::HORIZON_CLIENTS_ONLY_REASON
         } else {
-            crate::content_identity::MISMATCH
+            crate::content_identity::NEEDS_HORIZON
         };
         let reason = horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text));
         let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
@@ -3334,6 +3347,10 @@ fn play(
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
+        // Not for a client whose packets a mod rewrites or an older release reads.
+        chunk_holds: (rewriter.is_none() && c.older_client().is_none())
+            .then(|| parts.channels.chunk_ref.holds())
+            .flatten(),
         packet_counts: packet_counts.clone(),
         connect: typed,
         older_client: c.older_client(),
@@ -6509,6 +6526,7 @@ mod outgoing_budget_tests {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            chunk_holds: None,
             packet_counts: Arc::default(),
             connect: None,
             older_client: None,

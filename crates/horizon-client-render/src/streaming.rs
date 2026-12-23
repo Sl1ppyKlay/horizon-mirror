@@ -330,6 +330,8 @@ struct MeshSettings {
     translucent_layers: Arc<[bool]>,
     block_layers: Arc<crate::mesher::BlockLayerTable>,
     leaf_culling: LeafCullingMode,
+    /// The job may answer with the section's visibility alone (`deferred`).
+    defer: bool,
     /// Meshed with less detail ([`DistantDetail`]).
     distant: bool,
 }
@@ -1357,6 +1359,7 @@ pub struct Streaming {
     lit: FxHashSet<(i32, i32)>,
     /// Columns whose sections have been meshed at least once.
     meshed: FxHashSet<(i32, i32)>,
+    deferral: deferred::Deferral,
     /// Dirty sections of loaded columns past the render distance, meshed once
     /// the player comes closer, and the area they were set aside for.
     waiting: FxHashMap<(i32, i32), SectionMask>,
@@ -1449,11 +1452,13 @@ pub struct Streaming {
     pub distant_detail: DistantDetail,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
-    /// Applied edits by sequence, replayed onto light jobs snapshotted before them.
+    /// Applied edits by sequence: a light job snapshotted before one near it is out of date.
     light_log: Vec<(u64, (i32, i32, i32))>,
     light_edit_sequence: u64,
     /// Edit sequence at each in-flight light job's snapshot.
     light_snapshots: FxHashMap<(i32, i32), u64>,
+    /// Columns whose last light job came back out of date (`apply_lit`).
+    light_raced: FxHashSet<(i32, i32)>,
     pub generated_total: u64,
     pub meshed_total: u64,
     /// Chunks come from a server (`insert_remote`/`forget`): nothing is
@@ -2083,14 +2088,17 @@ pub struct WorkerContext {
     pub part_tables: Arc<crate::mesher::part_tables::PartTables>,
 }
 mod alias_lod;
+mod band_ranks;
 mod bounded;
 mod distant_detail;
 mod dynamic_emission;
 mod queue_census;
 pub use queue_census::QueueCensus;
+mod deferred;
 mod forced_cover;
 mod forced_ring;
 pub mod immediate_mesh;
+pub use deferred::NEAR_CHUNKS;
 mod mesh_job;
 mod regenerate;
 mod relight_now;
@@ -2236,6 +2244,7 @@ impl Streaming {
             compile_started: Default::default(),
             lit: Default::default(),
             meshed: Default::default(),
+            deferral: Default::default(),
             waiting: Default::default(),
             edge_since: None,
             waiting_area: ((0, 0), 0, 0),
@@ -2283,6 +2292,7 @@ impl Streaming {
             light_log: Vec::new(),
             light_edit_sequence: 0,
             light_snapshots: Default::default(),
+            light_raced: Default::default(),
             generated_total: 0,
             meshed_total: 0,
             remote: false,
@@ -2423,10 +2433,12 @@ impl Streaming {
         for key in keys {
             self.lit.remove(&key);
             self.meshed.remove(&key);
+            self.deferral.built.remove(&key);
             if self.lighting.remove(&key).is_some() {
                 unfinished.push(key);
             }
             self.light_snapshots.remove(&key);
+            self.light_raced.remove(&key);
             self.decorated.remove(&key);
         }
         unfinished
@@ -2578,6 +2590,7 @@ impl Streaming {
         for &(x, z) in gone {
             self.lit.remove(&(x, z));
             self.meshed.remove(&(x, z));
+            self.deferral.built.remove(&(x, z));
             self.lighting.remove(&(x, z));
             world.dirty_sections.take_column(x, z);
             world.entities_pending.remove(&(x, z));
@@ -2996,6 +3009,10 @@ impl Streaming {
     pub fn pending(&self) -> usize {
         self.shared.queue.lock().unwrap().len()
     }
+    /// Whether any section is being meshed.
+    pub fn is_meshing_any(&self) -> bool {
+        !self.meshing.is_empty()
+    }
     /// Whether any chunk is queued or on its way from generation to a mesh.
     pub fn busy(&self) -> bool {
         self.edge_since.is_some()
@@ -3260,6 +3277,10 @@ impl Streaming {
                     self.meshing.remove(&(x, sy, z));
                     self.compile_started.insert((x, sy, z), seq);
                     self.meshed_total += 1;
+                    // Meshed in full though it could have waited: it had block entities.
+                    if !mesh.deferred {
+                        self.deferral.keep(x, sy, z);
+                    }
                     resume.uploads.push(((x, sy, z), mesh));
                 }
             }
@@ -3346,8 +3367,10 @@ impl Streaming {
                     world.entities_pending.remove(key);
                     self.lit.remove(key);
                     self.meshed.remove(key);
+                    self.deferral.built.remove(key);
                     self.lighting.remove(key);
                     self.light_snapshots.remove(key);
+                    self.light_raced.remove(key);
                     world.dirty_sections.take_column(key.0, key.1);
                 }
                 let far_set: FxHashSet<(i32, i32)> = far.iter().copied().collect();
@@ -3881,6 +3904,8 @@ impl Streaming {
                 .unwrap()
                 .tables
                 .has_section_geometry();
+            self.deferral
+                .seen_first(&mut candidates, room, &self.meshed, world);
             // `self.meshing.len()` is the in-flight job proxy for admission: a
             // resubmitted section replaces its pending job but keeps one
             // `meshing` entry, so this is a section count, not a job count.
@@ -3892,6 +3917,7 @@ impl Streaming {
                 self.meshing.len(),
                 &settings,
                 &mut self.meshed,
+                &mut self.deferral,
                 &mut self.meshing,
                 skip_all_air,
                 &mut self.compile_started,
@@ -4030,36 +4056,6 @@ impl Streaming {
         world.dirty_light.extend(columns);
         inline
     }
-    /// A light job computed from blocks older than some edits: redo those
-    /// edits on top of its result.
-    fn replay_light_edits(&mut self, world: &mut World, x: i32, z: i32, snapshot: u64) {
-        let positions: Vec<(i32, i32, i32)> = self
-            .light_log
-            .iter()
-            .filter(|(seq, p)| {
-                *seq > snapshot && ((p.0 >> 4) - x).abs() <= 1 && ((p.2 >> 4) - z).abs() <= 1
-            })
-            .map(|(_, p)| *p)
-            .collect();
-        if !positions.is_empty() {
-            let mut changed = LightChanges::default();
-            crate::light::relight(
-                &mut world.chunks,
-                &self.light_tables,
-                self.sky_light,
-                &positions,
-                true,
-                &mut changed,
-            );
-            Self::mark_light_changes(world, &changed);
-            Self::relight_beside_unlit(world, &changed);
-        }
-        let oldest = self.light_snapshots.values().copied().min();
-        match oldest {
-            Some(oldest) => self.light_log.retain(|(seq, _)| *seq > oldest),
-            None => self.light_log.clear(),
-        }
-    }
     /// A column whose light an edit changed beside a column not lit yet gets
     /// a full light job ([`crate::light::beside_unlit`]).
     fn relight_beside_unlit(world: &mut World, changed: &LightChanges) {
@@ -4166,6 +4162,7 @@ impl Streaming {
         self.waiting.shrink_to_fit();
         self.written.shrink_to_fit();
         self.light_snapshots.shrink_to_fit();
+        self.light_raced.shrink_to_fit();
         self.deferred.shrink_to_fit();
         self.received_scratch.shrink_to_fit();
         self.finalize_scratch.shrink_to_fit();
@@ -4861,23 +4858,10 @@ impl Streaming {
         }
         self.band = band;
         self.generation_scan.exhausted = false;
-        let Some(band) = band else {
-            return;
-        };
-        // Decoration reaches two chunks past the band and generation three.
-        const REACH: i32 = 4;
-        let (x0, x1) = (band.x0 - REACH, band.x1 + REACH);
-        let first = match self.band_ranked {
-            Some((rx0, rx1, next)) if (rx0, rx1) == (x0, x1) => next,
-            _ => band.z0 - REACH,
-        };
-        let end = band.z1 + REACH;
-        for z in first..=end {
-            for x in x0..=x1 {
-                self.decoration_order.rank_or_append(x, z);
-            }
+        match band {
+            Some(band) => self.rank_band(band),
+            None => self.band_ranked = None,
         }
-        self.band_ranked = Some((x0, x1, end.max(first - 1) + 1));
     }
     /// What holds up the columns `keys`, for a task that stopped advancing:
     /// how many are not loaded, loaded but unlit with a light job in flight,
@@ -5933,6 +5917,7 @@ fn submit_mesh_candidates(
     in_flight_jobs: usize,
     settings: &MeshSettings,
     meshed: &mut FxHashSet<(i32, i32)>,
+    deferral: &mut deferred::Deferral,
     meshing: &mut FxHashMap<(i32, i32, i32), u64>,
     skip_all_air: bool,
     compile_started: &mut FxHashMap<(i32, i32, i32), u64>,
@@ -6027,7 +6012,10 @@ fn submit_mesh_candidates(
                     region.clone(),
                     model_data.clone(),
                     *sequence,
-                    settings.clone(),
+                    MeshSettings {
+                        defer: deferral.job(x, sy, z),
+                        ..settings.clone()
+                    },
                 ),
             });
             submitted += 1;
@@ -7596,6 +7584,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            defer: false,
             distant: false,
         };
         let mut meshed = FxHashSet::default();
@@ -7632,6 +7621,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             false,
             &mut compile_started,
@@ -7673,6 +7663,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             false,
             &mut compile_started,
@@ -7706,6 +7697,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             false,
             &mut compile_started,
@@ -7760,6 +7752,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            defer: false,
             distant: false,
         }
     }
@@ -7806,6 +7799,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             true,
             &mut compile_started,
@@ -7861,6 +7855,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             false,
             &mut compile_started,
@@ -7918,6 +7913,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             true,
             &mut compile_started,
@@ -7979,6 +7975,7 @@ mod tests {
             0,
             &settings,
             &mut meshed,
+            &mut Default::default(),
             &mut meshing,
             true,
             &mut compile_started,

@@ -6,6 +6,7 @@
 # path's entries names their kind, their cfg or both: `path  kind=field  #issue`, `path  kind=fn  cfg=unix  #issue`
 # (`cfg=` alone: the unconditional ones). Lines starting with # are comments.
 horizon_client::game::native_book_backings::Key  kind=struct  #22884
+horizon_client::game::native_teams::color_name  #27314
 horizon_client::game::native_book_backings::Key::dimension  #22884
 horizon_client::game::native_book_backings::Key::pos  #22884
 horizon_client::game::native_book_backings::Key::slot  #22884
@@ -783,3 +784,35 @@ horizon_client::game::regions::Game<'_>::answer_region_claims  kind=method  #270
 
 # Every world open hands its data preload over (`finish_open_world_with_sync`); this one is left for tests.
 horizon_client::game::Game<'_>::finish_open_world  kind=method  #25257
+
+# The End credits flag moved to `lan::guest::Guest::won_game`, where the other regions can see it.
+horizon_client::game::lan_actions::GuestPlay::won_game  kind=field  #27230
+
+# ChunkBatchSizeCalculator moved to horizon_protocol::chunk_batch, which horizon-bots shares.
+horizon_client::game::remote::chunk_batch  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::aggregated_nanos_per_chunk  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::batch_open  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::between_polls  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::desired_chunks_per_tick  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::finish  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::last_poll_end  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_end  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_end_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_start  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::note_poll_start_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::old_samples_weight  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_finished  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_finished_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start_at  #27203
+horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::started  #27203
+horizon_client::game::native_hooks::client_chat_receive_game  #27289
+horizon_client::game::native_hooks::client_chat_receive_game::Game<'_>::native_client_chat_receive_game  #27289
+horizon_client::game::native_hooks::client_chat_receive_overlay  #27289
+horizon_client::game::native_hooks::client_chat_receive_overlay::Game<'_>::native_client_chat_receive_overlay  #27289
+horizon_client::game::native_hooks::client_chat_send  #27289
+horizon_client::game::native_hooks::client_chat_send::Game<'_>::native_client_chat_send  #27289
+horizon_client::game::native_panel_recipes::RECIPE_PANEL  #27239
+horizon_client::game::fangs::fangs_allied  #27366
+horizon_client_render::font::Font::has_default  #27425
