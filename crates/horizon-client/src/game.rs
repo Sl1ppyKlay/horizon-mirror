@@ -199,7 +199,7 @@ use winit::{
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowId},
+    window::{CursorGrabMode, CustomCursor, Window, WindowId},
 };
 use {
     horizon_core::dimension::Dimension as LevelDimension,
@@ -1377,6 +1377,9 @@ struct Game<'a> {
     cursor: GuiPointer,
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
+    /// A transparent one-pixel cursor used while the pointer is captured. Keeping an actual
+    /// cursor selected prevents Windows from drawing a stale system cursor after reconnects.
+    hidden_cursor: Option<CustomCursor>,
     captured: bool,
     /// Native grab mode used by winit. Linux window managers can drop the
     /// grab without a focus event, leaving `captured` true but stale.
@@ -2300,6 +2303,9 @@ struct Game<'a> {
     level_shapes: horizon_client::chunk::LevelShapes,
     /// This game is that server thread's (game/world/integrated.rs).
     serving: Option<integrated::Serving>,
+    /// The integrated window's flags, shared into region games so a region can publish the
+    /// F3 server values it holds.
+    serving_flags: Option<Arc<integrated::Flags>>,
     /// The dedicated server's run in flight, for a worker's panic to stop and
     /// save it (game/interface/dedicated/mod.rs, `EmergencyStop`).
     emergency_save: Option<std::sync::Arc<dedicated::EmergencyStop>>,
@@ -3871,8 +3877,13 @@ impl Game<'_> {
     /// `HORIZON_TERRAIN_TIERS=0` keeps every column as it is.
     fn tier_terrain(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let integrated = self.serving.is_some();
-        if !(integrated || self.is_dedicated_server())
+        let flags = self
+            .serving
+            .as_ref()
+            .map(integrated::Serving::debug_flags)
+            .or_else(|| self.serving_flags.clone());
+        let integrated = flags.is_some();
+        if !(integrated || self.is_dedicated_server() || self.regions.worker)
             || !*ON.get_or_init(|| std::env::var("HORIZON_TERRAIN_TIERS").as_deref() != Ok("0"))
         {
             return;
@@ -3895,7 +3906,11 @@ impl Game<'_> {
                 .filter(|g| g.address == horizon_client::lan::conn::MEMORY_ADDRESS && !g.is_fake())
                 .count()
         });
-        let swaps = (integrated && windows <= 1).then(|| &*horizon_client::lan::handoff::SWAPS);
+        let split_players = flags
+            .as_ref()
+            .is_some_and(|flags| flags.has_split_players());
+        let swaps = (integrated && windows <= 1 && !split_players)
+            .then(|| &*horizon_client::lan::handoff::SWAPS);
         self.terrain_tiers
             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }
@@ -6159,10 +6174,7 @@ impl Game<'_> {
                 atlas_revision: self.gui.atlas.revision,
                 nether: self.nether_lighting(),
                 lid: &|p: [i32; 3]| self.chest_lid(p, alpha as f32),
-                sign: &|p| match self.world.block_entities.get(&(p[0], p[1], p[2])) {
-                    Some(BlockEntity::Sign(sign)) => Some(sign),
-                    _ => None,
-                },
+                sign: &|p| self.drawn_sign(p),
                 sign_revision: Some(self.world.block_entities.sign_revision()),
                 banner: &|p, visit| self.visit_banner_layers_at(p, visit),
                 skull: &|p| self.skull_skin_at(p),
@@ -9159,7 +9171,7 @@ impl Game<'_> {
             && !self
                 .res
                 .facts()
-                .get(self.world.block(block[0], block[1], block[2]))
+                .get(self.world.drawn_block(block[0], block[1], block[2]))
                 .solid_render;
         // The cave culling search runs on its worker while the frame is prepared.
         if cave_culling
@@ -12174,6 +12186,7 @@ impl<'a> Game<'a> {
             legacy_block_suppressed: None,
             cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
+            hidden_cursor: None,
             captured: false,
             capture_mode: None,
             regrab_on_refocus: false,
@@ -12643,6 +12656,7 @@ impl<'a> Game<'a> {
             integrated: None,
             level_shapes: Default::default(),
             serving: None,
+            serving_flags: None,
             emergency_save: None,
             world_options: None,
             options_to_world_options: false,

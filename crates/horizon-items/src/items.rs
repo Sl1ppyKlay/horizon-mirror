@@ -2581,8 +2581,16 @@ pub fn int_provider_with(
         random: &mut impl RandomSource,
         mut condition: &mut impl FnMut(&Value) -> bool,
     ) -> Option<Value> {
-        let Value::Object(object) = value else {
-            return Some(value.clone());
+        let object = match value {
+            Value::Object(object) => object,
+            Value::Array(values) => {
+                let mut copy = values.clone();
+                for value in &mut copy {
+                    *value = resolve(value, random, condition)?;
+                }
+                return Some(Value::Array(copy));
+            }
+            _ => return Some(value.clone()),
         };
         let kind = full(object.get("type").and_then(Value::as_str).unwrap_or(""));
         if kind == "minecraft:conditional" {
@@ -2883,7 +2891,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 .matches_block_state(c, self.block, self.properties),
             "minecraft:match_tool" => self
                 .held
-                .is_some_and(|held| self.item_matches(&c["predicate"], held)),
+                .is_some_and(|held| self.items.item_matches(&c["predicate"], held)),
             // `EnchantmentActiveCheck.test`: the ENCHANTMENT_ACTIVE
             // parameter, absent from every loot context vanilla builds
             // (only `Enchantment.locationContext` sets it), and absent
@@ -2979,71 +2987,6 @@ impl<R: RandomSource> LootContext<'_, R> {
             }
             _ => false,
         }
-    }
-    /// `ItemPredicate.test` for the fields this engine reads: `items` (an id, a
-    /// tag or a list), `count`, exact `components`, `enchantments` and `custom_data`.
-    fn item_matches(&self, p: &Value, stack: &ItemStack) -> bool {
-        // MinMaxBounds.Ints: a number is an exact bound.
-        let within = |bounds: &Value, n: u32| match bounds.as_i64() {
-            Some(exact) => i64::from(n) == exact,
-            None => {
-                bounds["min"].as_i64().is_none_or(|m| i64::from(n) >= m)
-                    && bounds["max"].as_i64().is_none_or(|m| i64::from(n) <= m)
-            }
-        };
-        let named = |id: &str| match id.strip_prefix('#') {
-            Some(tag) => self.items.item_in_tag(tag, &stack.item),
-            None => loot_namespaced(id) == *stack.item,
-        };
-        let items_ok = match &p["items"] {
-            Value::Null => true,
-            Value::String(id) => named(id),
-            Value::Array(ids) => ids.iter().filter_map(Value::as_str).any(named),
-            _ => false,
-        };
-        // EnchantmentsPredicate: each entry needs one of its enchantments (any
-        // at all when it names none) at a level in range.
-        let enchants_ok = p["predicates"]["minecraft:enchantments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|e| {
-                Self::enchant_pool(&self.items.enchantments, &e["enchantments"])
-                    .iter()
-                    .map(|id| stack.enchantment_level(id))
-                    .chain(
-                        stack
-                            .enchantments()
-                            .iter()
-                            .filter(|_| e["enchantments"].is_null())
-                            .map(|(_, level)| *level),
-                    )
-                    .any(|level| level > 0 && within(&e["levels"], level))
-            });
-        let custom_ok = p["predicates"]
-            .get("minecraft:custom_data")
-            .is_none_or(|pattern| {
-                horizon_world::loot::custom_data_matches(pattern, stack.custom_data())
-            });
-        // DataComponentExactPredicate: the stack's value, or its item's, equals each.
-        let components_ok = p["components"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .all(|(id, want)| {
-                let id = loot_namespaced(id);
-                let wants = if id == "minecraft:custom_data" {
-                    custom_data_tags(want).unwrap_or_default()
-                } else {
-                    vec![horizon_client_core::scoreboard::json_to_tag(want)]
-                };
-                stack.component(&id, self.items).is_some_and(|have| {
-                    wants
-                        .iter()
-                        .any(|want| crate::item_data::same_component_value(&id, &have, want))
-                })
-            });
-        items_ok && within(&p["count"], stack.count) && enchants_ok && custom_ok && components_ok
     }
     /// `EntryBase.getWeight`: `max(floor(weight + quality * luck), 0)`. The
     /// pool consumer keeps a candidate iff this is positive, so expansion
@@ -3992,8 +3935,8 @@ impl<R: RandomSource> LootContext<'_, R> {
                 // CopyComponentsFunction: the source getter's components,
                 // filtered by `include`/`exclude`, applied over the
                 // stack's own. The block entity's collected components
-                // are carried; an entity contributes its custom name and
-                // player profile.
+                // are carried; an entity contributes the ones
+                // `LootEntity::components` names.
                 "minecraft:copy_components" => {
                     use horizon_core::nbt::Tag;
                     let source = f["source"].as_str().unwrap_or("");
@@ -4009,19 +3952,9 @@ impl<R: RandomSource> LootContext<'_, R> {
                             })
                             .unwrap_or_default()
                     } else {
-                        match self.source_entity(source) {
-                            Some(e) => {
-                                let mut v = Vec::new();
-                                if let Some(name) = &e.custom_name {
-                                    v.push(("minecraft:custom_name".to_owned(), name.clone()));
-                                }
-                                if let Some(profile) = &e.profile {
-                                    v.push(("minecraft:profile".to_owned(), profile.clone()));
-                                }
-                                v
-                            }
-                            None => Vec::new(),
-                        }
+                        self.source_entity(source)
+                            .map(horizon_world::loot::LootEntity::components)
+                            .unwrap_or_default()
                     };
                     let listed = |key: &str| -> Option<Vec<String>> {
                         f[key].as_array().map(|list| {
@@ -4056,6 +3989,8 @@ impl<R: RandomSource> LootContext<'_, R> {
                             stack.data_mut().set_loot_component(&id, &Some(tag));
                         }
                     }
+                    // A temperate chicken's variant is an egg's own.
+                    crate::item_data::clean_stack(stack, &self.items.component_defaults);
                 }
                 // SetRandomDyesFunction: that many dye colours picked at
                 // random and mixed in (`DyedItemColor.applyDyes` also
@@ -4169,6 +4104,19 @@ impl<R: RandomSource> LootContext<'_, R> {
 /// default a bare or empty-namespace name to.
 fn loot_namespaced(id: &str) -> String {
     horizon_world::datafix::dynamic::namespaced(id)
+}
+
+/// `value` as `OptionalFieldCodec` reads it: a field written as `null` is absent.
+fn without_nulls(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), without_nulls(v)))
+            .collect(),
+        Value::Array(values) => values.iter().map(without_nulls).collect(),
+        _ => value.clone(),
+    }
 }
 
 /// `SetComponentsFunction.run`: `ItemStack.applyComponentsAndValidate` with
@@ -4654,6 +4602,17 @@ mod tests {
             seen[trials as usize] += 1;
         }
         assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    }
+
+    /// A provider that picks its value by a condition is also evaluated among another's `inputs`.
+    #[test]
+    fn an_integer_provider_picks_conditional_inputs() {
+        let picked = json!({"type":"conditional","condition":{},"on_true":5,"on_false":3});
+        let sum = json!({"type":"add","inputs":[picked, 1]});
+        for (holds, expected) in [(true, 6), (false, 4)] {
+            let count = int_provider_with(&sum, &mut LegacyRandom::new(7), |_| holds);
+            assert_eq!(count, Some(expected), "{holds}");
+        }
     }
 
     /// `Instrument.DIRECT_CODEC` reads `durability_damage` as a non-negative

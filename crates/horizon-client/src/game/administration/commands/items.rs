@@ -1,6 +1,6 @@
 //! `/item` (ItemCommands) and `if items`/`if slots`: addressing the item
 //! slots of the player, mobs, armor stands, item frames and containers.
-use super::{Arg, Context, Game, R, Target, err};
+use super::{Arg, Context, Game, R, Target, compute::ComputeContext, err};
 use crate::game::mount_menu;
 use horizon_client::{
     command::{
@@ -45,6 +45,8 @@ pub(in crate::game) enum Slot {
     /// The ender dragon's equipment (`EquipmentSlot` ordinal).
     Dragon(u32, usize),
     Frame(u32),
+    /// An item display's item: `ItemDisplay.getSlot(0)`.
+    Display(u32),
     /// A dropped item's stack: `ItemEntity.getSlot(0)`, the `contents` slot.
     Item(u32),
     /// A chest or hopper minecart's slot (`ContainerEntity.getChestVehicleSlot`).
@@ -330,6 +332,15 @@ impl Game<'_> {
                     add(Slot::Frame(*id));
                 }
             }
+            // `ItemDisplay.getSlot(0)`.
+            Owner::Entity(Target::Other(id)) => {
+                let mut others = self.others.iter();
+                if others.any(|o| o.id == *id && o.kind == "minecraft:item_display")
+                    && container_slots(name, 1).next().is_some()
+                {
+                    add(Slot::Display(*id));
+                }
+            }
             // `ItemEntity.getSlot(0)`: `contents`, `container.0` and `hotbar.0`
             // are all slot 0 (`SlotRanges`), and it holds the stack.
             Owner::Entity(Target::Item(id)) => {
@@ -585,6 +596,12 @@ impl Game<'_> {
                 .filter(|s| &*s.item != "minecraft:air" && s.count > 0),
             Slot::Dragon(id, i) => self.dragon.get(*id)?.equipment.get(*i).cloned(),
             Slot::Frame(id) => self.item_frames.iter().find(|f| f.id == *id)?.item.clone(),
+            Slot::Display(id) => {
+                let item = self.persist.raw.get(id)?.get("item")?;
+                horizon_client::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
+                    horizon_client::save::item_from_nbt(item)
+                })
+            }
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())
                 .flatten(),
@@ -1153,6 +1170,28 @@ impl Game<'_> {
                 }
                 None => false,
             },
+            // `ItemDisplay.setItemStack`: the display is kept as the compound it saves.
+            Slot::Display(id) => {
+                let tag = self.persist.raw.entry(*id);
+                let Tag::Compound(saved) = tag.or_insert_with(|| Tag::Compound(Default::default()))
+                else {
+                    return false;
+                };
+                match stack {
+                    Some(stack) => {
+                        // The stack keeps its id here; `write_display_nbt` leaves it out of `/data get`.
+                        let item = horizon_client::lan::provenance::maybe_disk_codec(
+                            stack.stack_id.is_tracked(),
+                            || horizon_client::save::item_to_nbt(&stack),
+                        );
+                        saved.insert("item".into(), item);
+                    }
+                    None => {
+                        saved.remove(&"item".into());
+                    }
+                }
+                true
+            }
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| match slots.get_mut(*i) {
                     Some(slot) => {
@@ -1445,14 +1484,25 @@ impl Game<'_> {
                         stack.count = (base + n).clamp(0, max as i32) as u32;
                     }
                     "minecraft:limit_count" => {
-                        let min = m["limit"]["min"].as_i64().or(m["limit"].as_i64());
-                        let max = m["limit"]["max"].as_i64().or(m["limit"].as_i64());
-                        if let Some(min) = min {
-                            stack.count = stack.count.max(min as u32);
+                        let mut known = true;
+                        let count = horizon_world::loot::limited_count(
+                            &m["limit"],
+                            stack.count as i32,
+                            |bound| {
+                                horizon_items::items::int_provider_with(bound, rng, |condition| {
+                                    self.conditions_hold(condition, this, origin)
+                                })
+                                .unwrap_or_else(|| {
+                                    known = false;
+                                    0
+                                })
+                            },
+                        );
+                        // As for `set_count`, a provider Horizon can't evaluate keeps the stack.
+                        if !known {
+                            return Some(stack);
                         }
-                        if let Some(max) = max {
-                            stack.count = stack.count.min(max as u32);
-                        }
+                        stack.count = count.max(0) as u32;
                     }
                     "minecraft:set_damage" => {
                         let max = self
@@ -1461,13 +1511,20 @@ impl Game<'_> {
                             .get(&stack.item)
                             .map_or(0, |i| i.max_damage);
                         if max > 0 {
-                            let f = match m["damage"].as_f64() {
-                                Some(f) => f as f32,
-                                None => {
-                                    let lo = m["damage"]["min"].as_f64().unwrap_or(0.) as f32;
-                                    let hi = m["damage"]["max"].as_f64().unwrap_or(0.) as f32;
-                                    lo + rng.next_float() * (hi - lo)
-                                }
+                            let damage = &m["damage"];
+                            let f = if let Some(f) = damage.as_f64() {
+                                f as f32
+                            } else if let (Some(lo), Some(hi)) =
+                                (damage["min"].as_f64(), damage["max"].as_f64())
+                            {
+                                lo as f32 + rng.next_float() * (hi as f32 - lo as f32)
+                            } else {
+                                // ContextFloatProvider.getFloat: an ArithmeticException or a
+                                // non-finite value reads as 0.
+                                self.provider_float(damage, &ComputeContext::default(), 0)
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .unwrap_or(0.)
                             };
                             let base = if m["add"].as_bool() == Some(true) {
                                 1. - stack.damage as f32 / max as f32
@@ -4004,6 +4061,8 @@ mod set_custom_data_tests {
     }
 }
 
+#[cfg(test)]
+mod item_display_tests;
 #[cfg(test)]
 mod item_entity_contents_tests;
 
