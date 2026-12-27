@@ -1504,6 +1504,8 @@ struct Game<'a> {
     last_input: Instant,
     /// Controllers (Horizon's own).
     pad: pad::Pads,
+    /// Play touch controls (Android touch input, part 11a).
+    touch_play: android_touch::PlayTouch,
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
@@ -2366,9 +2368,8 @@ struct Game<'a> {
     debug_paint: RefCell<horizon_client::debug_overlay::PaintCache>,
     /// The F3 overlay's last reading of the refresh rate, and when it was taken.
     debug_refresh: std::cell::Cell<Option<(Instant, Option<u32>)>>,
-    /// `Minecraft.gpuUtilization`: the last timed frame's GPU time over its
-    /// CPU time, in percent.
-    gpu_utilization: f64,
+    /// `Minecraft.gpuUtilization`, for the F3 line.
+    gpu_utilization: horizon_client::perf_overlay::GpuUtilization,
     /// GPU Culling's Auto mode: what it has decided from the frames' CPU and GPU times.
     gpu_culling_auto: horizon_client::autotune::GpuCullingAuto,
     /// Dynamic Resolution: the scale it has the world at (`frame_autotune`).
@@ -2436,6 +2437,8 @@ struct Game<'a> {
     /// (`LocalPlayer.raycastHitResult`: a spear's `attack_range`), before the
     /// tick's number keys change it.
     tick_mob: Option<Option<(usize, f64, [f64; 3])>>,
+    /// The hotbar slot the tick's pick read, before its number keys selected another.
+    tick_selected: usize,
     /// Number keys queued by mods via `ClientHost::click_mapping`: FIFO, 64 per drain, 1,024 max.
     hotbar_presses: horizon_client::input_queue::InputQueue<(u64, usize)>,
     /// Physical keyboard/gamepad hotbar number keys (`keyHotbarSlots[i].consumeClick`):
@@ -2872,7 +2875,12 @@ impl Game<'_> {
         if !self.res.behaviours().is_shulker_box(state) {
             return None;
         }
-        let progress = anims.shulkers.get(&pos).map_or(0.0, |s| s.progress);
+        // A ghost marked for targeting is drawn at rest, whatever lid the block it covers has.
+        let progress = if self.world.targeted_ghost_at(pos) == Some(state) {
+            0.0
+        } else {
+            anims.shulkers.get(&pos).map_or(0.0, |s| s.progress)
+        };
         let facing = self
             .pack
             .assets
@@ -8568,6 +8576,15 @@ impl Game<'_> {
                     ),
                 );
                 map.insert("Air".into(), horizon_core::nbt::Tag::Short(p.air as i16));
+                // Entity.saveWithoutId writes TicksFrozen only above 0.
+                if p.ticks_frozen > 0 {
+                    map.insert(
+                        "TicksFrozen".into(),
+                        horizon_core::nbt::Tag::Int(p.ticks_frozen),
+                    );
+                } else {
+                    map.remove(&"TicksFrozen".into());
+                }
                 // Entity.saveWithoutId: the live portal cooldown, as for Fire/Air.
                 map.insert(
                     "PortalCooldown".into(),
@@ -9556,13 +9573,13 @@ impl Game<'_> {
                 .as_ref()
                 .filter(|h| self.block_outline_allowed(h))
                 .filter(|h| {
-                    let state = self.world.block(h.pos[0], h.pos[1], h.pos[2]);
+                    let state = self.crosshair_state(h.pos);
                     let mut canceled = false;
                     self.native_block_highlight(h.pos, state, alpha as f32, &mut canceled);
                     !canceled
                 })
                 .map(|h| {
-                    let state = self.world.block(h.pos[0], h.pos[1], h.pos[2]);
+                    let state = self.crosshair_state(h.pos);
                     let f = self.res.facts().get(state);
                     outline_after_terrain = self
                         .pack
@@ -9850,8 +9867,7 @@ impl Game<'_> {
                 spectator_hit.or_else(|| self.pick())
             };
             pack_inputs.selected_block = selected_hit.map(|hit| {
-                let [x, y, z] = hit.pos;
-                let state = self.world.block(x, y, z);
+                let state = self.crosshair_state(hit.pos);
                 (hit.pos, Self::block_particle_layer(&self.pack, state))
             });
         }
@@ -11914,10 +11930,6 @@ impl Game<'_> {
                                     ms(r.last_wait),
                                 );
                             }
-                            if let Some(&gpu) = r.gpu_times.last() {
-                                self.gpu_utilization =
-                                    f64::from(gpu) * 100.0 / f64::from(ms(cpu).max(0.001));
-                            }
                             let settled =
                                 self.screen == Screen::Playing && !self.streaming.terrain_loading();
                             if !exporting && let Some(presented) = presented_elapsed {
@@ -11971,6 +11983,9 @@ impl Game<'_> {
                             }
                         }
                         self.frame_stats.record_gpu(&r.gpu_times);
+                        // An export's interval is the video's step, not the time the frame took.
+                        self.gpu_utilization
+                            .frame(&r.gpu_times, presented_elapsed.filter(|_| !exporting));
                         r.gpu_times.clear();
                     }
                     if !exporting {
@@ -12441,6 +12456,7 @@ impl<'a> Game<'a> {
             last_presented: horizon_client::perf_overlay::PresentedClock::new(now),
             last_input: now,
             pad: Default::default(),
+            touch_play: Default::default(),
             input_source: play_input::input_source(role),
             frames: 0,
             framerate_limit_answer: None,
@@ -12876,7 +12892,7 @@ impl<'a> Game<'a> {
             debug_columns: Default::default(),
             debug_paint: Default::default(),
             debug_refresh: Default::default(),
-            gpu_utilization: 0.0,
+            gpu_utilization: Default::default(),
             gpu_culling_auto: horizon_client::autotune::GpuCullingAuto::with_integrated(
                 horizon_client::gfx::adapter().is_some_and(|a| a.kind == "integrated"),
             ),
@@ -12909,6 +12925,7 @@ impl<'a> Game<'a> {
             forced_hit: None,
             tick_hit: Default::default(),
             tick_mob: None,
+            tick_selected: 0,
             hotbar_presses: horizon_client::input_queue::InputQueue::new(hand::HOTBAR_PRESSES),
             physical_hotbar_presses: horizon_client::input_queue::HotbarQueue::new(
                 hand::PHYSICAL_HOTBAR_PRESSES,
