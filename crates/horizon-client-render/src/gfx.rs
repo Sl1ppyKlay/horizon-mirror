@@ -3595,14 +3595,14 @@ impl Renderer {
         self.prepared_draws.extend_from_slice(draws);
     }
 
-    /// Whether blocks staged as instances are drawn like their vertices in the entity stream:
-    /// not while something reads that stream's vertices for motion (frame generation, the
-    /// motion guide), a resource pack's own entity shaders draw it, or
-    /// [`BlockInstances::usable`] says no.
+    /// Block instances bypass the entity stream. Keep its vertices when motion
+    /// tracking, a native hook or a resource pack's entity shaders need them.
     pub fn instances_blocks(&self) -> bool {
         self.core_models.is_none()
             && !self.frame_gen.on
             && !self.draws_motion_guide()
+            && !native_render::needs().entity_spans
+            && !native_render::world_drawn_hooked()
             && BlockInstances::usable(&self.device.limits())
     }
 
@@ -6545,6 +6545,11 @@ impl Renderer {
         self.hud.pack_item = Some(gui);
         sprites
     }
+    /// The `Radius` of the glowing outline's blur passes from the next frame on (vanilla's
+    /// is 2).
+    pub fn set_outline_radius(&mut self, radius: f32) {
+        self.entity_outline.radius = radius;
+    }
     /// LevelRenderer.submitBlockOutline: the buffer holds `edges` per stroke, the black
     /// secondary stroke first when high contrast is on.
     #[horizon_mod_api_macros::replaceable]
@@ -6740,6 +6745,9 @@ impl Renderer {
     #[horizon_mod_api_macros::replaceable]
     pub fn release_surface(&mut self) {
         self.finish_surface_work();
+        // Room for the new one: what this one let go of, once the GPU is done with it.
+        self.graveyard = Default::default();
+        let _ = gpu_wait::wait(&self.device, None, None);
         *self
             .spare_surface
             .get_mut()
@@ -11154,15 +11162,39 @@ impl Renderer {
             ],
             frame.hand,
         );
+        let mut translucent_phase2 = false;
         if culling && let Some(cull) = &mut self.cull {
-            cull.upload(
+            // Only the camera's indirect lists. Culling already excludes pack terrain
+            // (including pack water). A split solid pass uses both draw ranges.
+            translucent_phase2 = !parts_split
+                && self.external.is_none()
+                && shadow_view.is_none()
+                && (!self.flat_on || self.flat.as_ref().is_none_or(|f| listed < f.min_sections))
+                && phase1_draws < solid_draws
+                && section_translucent > 0
+                && cull.attach_translucent(
+                    &self.device,
+                    &mut self.phase2_draws,
+                    &self.draws[solid_draws as usize..section_draws],
+                    visible.len(),
+                    &mut self.translucent_scratch,
+                );
+            if !cull.upload(
                 &self.device,
                 &mut self.uploads,
                 &mut encoder,
-                &self.draws[phase1_draws as usize..solid_draws as usize],
+                &self.phase2_draws,
                 &self.instances,
                 &self.globals,
-            );
+            ) {
+                return self.abandon_frame(frame_targets::Abandoned::grown(
+                    encoder,
+                    copies,
+                    surface_frame,
+                    fg_frames,
+                    backstop,
+                ));
+            }
         }
         // A `shaders/` pack's shadow pass draws its solid list with indirect multi-draws, as
         // frames without a pack draw theirs, not from the flat list (`pack_shadow_indirect`):
@@ -11322,8 +11354,14 @@ impl Renderer {
         }
         self.water_tops_scratch = tops;
         let shadow = shadow_indirect.then(|| shadow_solid_draws.clone());
+        // With no other views the phase 2 buffer owns the entire tail.
+        let end = if translucent_phase2 && mirror.is_none() && self.draws.len() == section_draws {
+            phase1_draws as usize
+        } else {
+            self.draws.len()
+        };
         if let Some((offset, range)) =
-            indirect_upload(&mut self.draws, flat_frame, shadow, self.multi_draw)
+            indirect_upload(&mut self.draws[..end], flat_frame, shadow, self.multi_draw)
         {
             // A flat frame's shadow draws found their room before the flat list left them out.
             if !Self::grow_indirect(
@@ -12966,6 +13004,10 @@ impl Renderer {
                     pass
                 };
             }
+            let (water_draws, water_base) = match cull {
+                Some(cull) if translucent_phase2 => (&cull.phase2, phase1_draws),
+                _ => (&self.indirect, 0),
+            };
             match self.flat.as_ref().filter(|_| flat_frame) {
                 // The pack draws translucent terrain after its deferred programs.
                 _ if pack_draws_water => {}
@@ -13074,8 +13116,8 @@ impl Renderer {
                                 pass.set_vertex_buffer(1, self.instances.slice(..));
                                 self.draw_sections_from(
                                     pass,
-                                    &self.indirect,
-                                    0,
+                                    water_draws,
+                                    water_base,
                                     solid_draws,
                                     translucent_draws,
                                     self.translucent_pulled(),
@@ -13122,8 +13164,8 @@ impl Renderer {
                     pass.set_vertex_buffer(1, self.instances.slice(..));
                     self.draw_sections_from(
                         &mut pass,
-                        &self.indirect,
-                        0,
+                        water_draws,
+                        water_base,
                         solid_draws,
                         translucent_draws,
                         // A shader pack's own translucent pipeline takes the vertex buffer.
