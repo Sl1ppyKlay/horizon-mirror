@@ -2426,7 +2426,7 @@ pub struct Renderer {
     prepared_draws: Vec<PreparedModelDraw>,
     /// The blocks staged for this frame (`stage_block_instances`), and what draws them.
     block_instances: BlockInstances,
-    block_draws: Option<block_instances::BlockDraws>,
+    block_draws: std::sync::OnceLock<block_instances::BlockDraws>,
     /// Ordinary-stream cuts for `prepared_draws`, filled once per frame.
     prepared_cuts: Vec<u32>,
     prepared_ranges: Vec<prepared_model::OrderedSpan>,
@@ -2595,6 +2595,8 @@ pub struct Renderer {
     indirect_capacity: u64,
     /// Indirect draws may set `first_instance` (the section origin).
     pub multi_draw: bool,
+    /// Without this downlevel flag wgpu accepts anisotropic samplers but uses 1x.
+    pub anisotropic_filtering: bool,
     /// The most draws an indirect multi-draw may hold and still be one command
     /// (`native_multi_draw_limit`).
     multi_draw_limit: u32,
@@ -3070,7 +3072,7 @@ fn sprite_sampler_descriptor(anisotropy: u16) -> wgpu::SamplerDescriptor<'static
     }
 }
 /// `Options.maxAnisotropyValue` for a `maxAnisotropyBit`: `1 << bit`, at most wgpu's 16.
-fn sampler_anisotropy(bit: i32) -> u16 {
+pub fn sampler_anisotropy(bit: i32) -> u16 {
     1u16 << bit.clamp(0, 4)
 }
 /// The anisotropy bit a classic pack's stitched atlas is padded for: vanilla's `Stitcher`
@@ -3578,6 +3580,12 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 impl Renderer {
+    /// The resolved swapchain route, or `None` when it cannot be queried.
+    pub fn swapchain_route(&self) -> Option<&'static str> {
+        self.surface.as_ref()?;
+        device::swapchain_route(&self.instance, self.info.backend)
+    }
+
     /// Uploads one generation of prepared geometry. A failed upload leaves the previous
     /// generation in place.
     pub fn install_prepared_models(
@@ -6189,7 +6197,7 @@ impl Renderer {
             prepared_models: None,
             prepared_draws: Vec::new(),
             block_instances: Default::default(),
-            block_draws: None,
+            block_draws: std::sync::OnceLock::new(),
             prepared_cuts: Vec::new(),
             prepared_ranges: Vec::new(),
             prepared_uploaded: Vec::new(),
@@ -6290,6 +6298,7 @@ impl Renderer {
             indirect,
             indirect_capacity: 1024,
             multi_draw,
+            anisotropic_filtering: downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING),
             multi_draw_limit,
             visible: Vec::new(),
             visible_lods: Vec::new(),
@@ -10826,20 +10835,10 @@ impl Renderer {
                 &self.entity_batch.combined[..((entity_quads * 4 - posed) as usize)],
             );
         }
-        if self.block_draws.is_none() && !self.block_instances.is_empty() {
-            self.block_draws =
-                frame_targets::made(&self.device, frame_targets::Kind::Buffers, || {
-                    block_instances::BlockDraws::new(
-                        &self.device,
-                        &self.reuse,
-                        &self.entity_bindings,
-                        self.output.frame.format,
-                        self.output.frame.linear_light,
-                        self.block_instances.replacement.take(),
-                    )
-                });
+        if !self.block_instances.is_empty() && self.block_draws.get().is_none() {
+            let _ = self.ensure_block_draws();
         }
-        let uploaded = match &mut self.block_draws {
+        let uploaded = match self.block_draws.get_mut() {
             Some(draws) => draws.upload(
                 &self.device,
                 &mut self.uploads,
@@ -12986,7 +12985,7 @@ impl Renderer {
                             core_models,
                             vertices: &self.entity_buffer,
                             indices: &self.indices,
-                            blocks: self.block_draws.as_ref(),
+                            blocks: self.block_draws.get(),
                             clipped: false,
                         },
                         self.prepared_models.as_ref(),
@@ -14461,8 +14460,8 @@ impl Renderer {
             // A scaled screenshot's encoder hit a GPU error and may have been rejected:
             // invalidate incremental caches and re-upload on the next frame.
             self.frame_lost = true;
-            // Made or grown in this frame without scopes of its own, it may be invalid.
-            self.block_draws = None;
+            // The block pipelines and instance buffer have their own error scopes.
+            // The skull draws may have been made under the screenshot's scopes.
             self.skull_draws = None;
             if let Some(vis) = &mut self.visbuf {
                 vis.forget();
@@ -14514,7 +14513,7 @@ impl Renderer {
             self.pre_present();
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
-                device::log_presenting(&self.info, self.config.present_mode);
+                device::log_presenting(&self.instance, &self.info, self.config.present_mode);
             }
             self.queue.present(surface_frame);
             if self.hdr.is_some()

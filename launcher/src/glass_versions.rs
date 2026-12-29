@@ -281,13 +281,14 @@ impl Launcher {
     pub(super) fn use_version_action(&self, tag: &str) -> Option<(String, String)> {
         let instance = self.selected_instance().filter(|i| i.java.is_none())?;
         let latest = horizon_launcher::nightly::latest_for(
-            instance.channel,
             &self.installed,
             self.settings.selected.as_deref(),
         );
         let follows = latest.as_deref() == Some(tag);
         let pin = (!follows).then_some(tag);
-        (instance.version.as_deref() != pin).then(|| {
+        // Use opens the held-update question, including when the old build is gone.
+        let held = follows && self.held_builds().is_some();
+        (held || instance.version.as_deref() != pin).then(|| {
             let tip = if follows {
                 trf(
                     "Play the latest in {instance}. It moves to each new one.",

@@ -52,25 +52,6 @@ def notes(chosen=None, picked=(), left_out=(), merged=(), issues=()):
 
 
 class NightlyTests(unittest.TestCase):
-    def test_only_old_dated_nightlies_are_pruned(self):
-        tags = [{"tagName": "nightly", "isPrerelease": True},
-                {"tagName": "nightly-2026-10-20", "isPrerelease": True},
-                {"tagName": "nightly-2026-10-21", "isPrerelease": True},
-                {"tagName": "nightly-2026-10-19", "isPrerelease": False},
-                {"tagName": "v0.2.80", "isPrerelease": False},
-                {"tagName": "nightly-2026-10-15-extra", "isPrerelease": True}]
-        self.assertEqual(nightly.stale(tags, dt.date(2026, 10, 28), 7), ["nightly-2026-10-20"])
-
-    def test_a_negative_retention_window_is_refused_and_today_is_never_pruned(self):
-        tags = [{"tagName": f"nightly-2026-11-{day:02d}", "isPrerelease": True} for day in range(10, 18)]
-        today = dt.date(2026, 11, 17)
-        self.assertEqual(nightly.stale(tags, today, 7), [])
-        # Even at a zero-day window the cutoff is today, so today's nightly is never older than it.
-        self.assertNotIn("nightly-2026-11-17", nightly.stale(tags, today, 0))
-        # A negative window used to move the cutoff into the future and doom every tag, today's included.
-        with self.assertRaisesRegex(ValueError, "non-negative"):
-            nightly.stale(tags, today, -1)
-
     def test_notes_list_what_reached_main_as_a_release_did(self):
         merged = [merged_pr(1, "Fix pistons", ["feature"], issues=[7]), merged_pr(2, "Water flows", []),
                   merged_pr(3, "CI only", ["skip-release"]), merged_pr(4, "Docs", [], paths=[])]
@@ -101,9 +82,8 @@ class NightlyTests(unittest.TestCase):
         text = notes(chosen=nightly.Ref("main", sha, None))
         self.assertIn(f"Source: commit {sha}, kept for good as the tag `nightly-source/2026-10-28-0c02067`", text)
 
-    def test_the_source_tag_outlives_every_prune(self):
+    def test_the_source_tag_is_not_a_dated_nightly(self):
         tag = nightly.source_tag("2026-10-20", "a" * 40)
-        self.assertEqual(nightly.stale([{"tagName": tag, "isPrerelease": True}], dt.date(2026, 11, 28), 7), [])
         self.assertIsNone(nightly.DATED.match(tag))
 
 
@@ -780,7 +760,7 @@ class ConcurrencyTests(unittest.TestCase):
         job = worker["jobs"]["mod-compatibility"]
         self.assertTrue(caller["with"]["candidate"])
         self.assertEqual(worker[True]["workflow_call"]["inputs"]["candidate"]["default"], "")
-        self.assertEqual(job["runs-on"], "${{ inputs.candidate && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-24.04' }}")
+        self.assertEqual(job["runs-on"], "${{ inputs.candidate && 'blacksmith-32vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404' }}")
         for step in job["steps"]:
             if "download-artifact@" in step.get("uses", ""):
                 self.assertEqual(step["if"], "inputs.candidate != '' && !inputs.smoke")
@@ -910,12 +890,16 @@ EOF
     def test_the_base_is_mains_green_commit_and_needs_no_sdk_yet(self):
         # The SDK of the Nightly's commit is built after this pick (nightly-build.yml), so none is looked for here.
         with patched_environment({"NIGHTLY_BASE": ""}), \
-                mock.patch.object(nightly.train, "green_main_head", return_value="a" * 40) as automatic, \
+                mock.patch.object(nightly.train, "green_main_head",
+                                  side_effect=lambda parity, going: ("c" if going else "a") * 40), \
                 mock.patch.object(nightly, "sdk_ready", side_effect=AssertionError("asked")), \
                 mock.patch.object(nightly, "is_ancestor", return_value=True), \
-                mock.patch.object(nightly, "git", side_effect=["a" * 40, NOW]):
-            self.assertEqual(nightly.green_base("horizon-rust/horizon", "").sha, "a" * 40)
-            automatic.assert_called_once_with(parity=True)
+                mock.patch.object(nightly, "git", side_effect=lambda *a: a[1] if a[0] == "rev-parse" else NOW):
+            # Only a real run here waits for harnesses still running (c); any other takes a commit they passed on (a).
+            for repo, dry, taken in (("horizon-rust/horizon", "false", "c"), ("horizon-rust/horizon", "true", "a"),
+                                     ("someone/fork", "false", "a")):
+                with self.subTest(repo=repo, dry=dry), patched_environment({"DRY_RUN": dry}):
+                    self.assertEqual(nightly.green_base(repo, "").sha, taken * 40)
         with patched_environment({"NIGHTLY_BASE": "b" * 40}), \
                 mock.patch.object(nightly.train, "green_main_head") as automatic, \
                 mock.patch.object(nightly, "is_ancestor", return_value=False), \
@@ -926,9 +910,10 @@ EOF
 
     def test_explicit_live_base_requires_both_passes_on_the_resolved_commit_before_building(self):
         sha = "a" * 40
-        for dry, checks, parity, builds in ((False, False, True, False), (False, True, False, False),
-                                            (False, True, True, True), (True, False, False, True)):
-            with self.subTest(dry=dry, checks=checks, parity=parity), \
+        for dry, checks, parity, going, builds in (
+                (False, False, True, False, False), (False, True, False, False, False), (False, True, True, False, True),
+                (False, True, False, True, True), (False, False, False, True, False), (True, False, False, False, True)):
+            with self.subTest(dry=dry, checks=checks, parity=parity, going=going), \
                     patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon", "NIGHTLY_BASE": sha[:12],
                                          "DRY_RUN": str(dry).lower(), "NIGHTLY_PRS": "", "NIGHTLY_ISSUE": ""}), \
                     mock.patch.object(nightly, "git", return_value=""), \
@@ -936,6 +921,7 @@ EOF
                     mock.patch.object(nightly.train, "passed_on",
                                       side_effect=lambda name, s: checks and name == "checks" and s == sha), \
                     mock.patch.object(nightly.train.parity_gate(), "passed", side_effect=lambda s: parity and s == sha), \
+                    mock.patch.object(nightly.train.parity_gate(), "under_way", side_effect=lambda s: going and s == sha), \
                     mock.patch.object(nightly, "build_set") as build:
                 if builds:
                     nightly.pick(force=True)
@@ -944,6 +930,36 @@ EOF
                     with self.assertRaises(SystemExit):
                         nightly.pick(force=True)
                     build.assert_not_called()
+
+    def test_nothing_is_signed_or_published_before_the_harnesses_passed(self):
+        jobs = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())["jobs"]
+        (wait,) = [step for step in jobs["parity"]["steps"] if "parity_gate.py" in step.get("run", "")]
+        self.assertEqual(wait["run"], 'python3 tools/parity_gate.py --wait "$SHA"')
+        self.assertEqual(wait["env"]["SHA"], "${{ needs.pick.outputs.sha }}")
+        self.assertEqual(wait["if"], "needs.pick.outputs.dry_run != 'true' && github.repository == 'horizon-rust/horizon'")
+        for part in (jobs["parity"], *jobs["parity"]["steps"]):
+            self.assertNotIn("continue-on-error", part)
+        for name in ("sign", "sdk-publish"):  # neither runs after a job it needs failed
+            self.assertIn("parity", jobs[name]["needs"])
+            self.assertNotRegex(str(jobs[name].get("if", "")), r"always\(\)|cancelled\(\)|failure\(\)|\|\|")
+        self.assertIn("needs.parity.result == 'success' &&", jobs["sdk-index"]["if"])
+        self.assertIn("needs.sign.result == 'success'", jobs["publish"]["if"])
+        for name in ("build", "sdk"):  # these start beside it
+            self.assertEqual(jobs[name]["needs"], "pick")
+
+    def test_an_older_commit_never_replaces_the_published_nightly(self):
+        old, new = "a" * 40, "b" * 40
+        for published, status, allowed in ((None, "", True), (new, "", True), (old, "ahead", True),
+                                           (old, "behind", False), (old, "diverged", False)):
+            with self.subTest(published=published, status=status), \
+                    patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
+                    mock.patch.object(nightly, "remote_refs", return_value={"nightly": published} if published else {}), \
+                    mock.patch.object(nightly, "gh", return_value=status):
+                if allowed:
+                    nightly.not_superseded(new)
+                else:
+                    with self.assertRaises(SystemExit):
+                        nightly.not_superseded(new)
 
     def test_a_final_source_that_is_not_mains_commit_stops_before_pushing(self):
         with patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
@@ -1229,7 +1245,7 @@ class OffMainDryRunTests(unittest.TestCase):
         self.assertEqual(step["env"]["NIGHTLY_OFF_MAIN"], "${{ inputs.off_main }}")
         self.assertEqual(pick["outputs"]["dry_run"], "${{ steps.mode.outputs.dry_run }}")
         # Every step that publishes, tags, rotates or prunes runs only when it isn't a dry run.
-        publishing = ("gh release", "nightly.py rotate", "keep-source", "nightly.py prune ", "git/refs")
+        publishing = ("gh release", "nightly.py rotate", "keep-source", "git/refs")
         steps = 0
         for name, job in jobs.items():
             if name == "dry-run-cleanup":
