@@ -1,13 +1,13 @@
 {
   "game": {
-    "label": "horizon-build-4a994c3b4b4f07a5719a80ba",
+    "label": "horizon-build-22a1fe8ff74c99cb8d702f39",
     "windows": {
-      "url": "https://github.com/Sl1ppyKlay/horizon-mirror/releases/download/horizon-build-4a994c3b4b4f07a5719a80ba/horizon-windows-x64.zip",
-      "sha256": "b485bfb5b8cc60ed08fb0fea25b73107ba441b1c8bd22e7240d26ca2b8a713ea"
+      "url": "https://github.com/Sl1ppyKlay/horizon-mirror/releases/download/horizon-build-22a1fe8ff74c99cb8d702f39/horizon-windows-x64.zip",
+      "sha256": "a6d5804fb8e2d984d04dbd4a13b4964c3081e8594d639c6abd27797a34712e2b"
     },
     "macos-arm64": {
-      "url": "https://github.com/Sl1ppyKlay/horizon-mirror/releases/download/horizon-build-4a994c3b4b4f07a5719a80ba/horizon-macos-arm64.zip",
-      "sha256": "9e3bfb4b984289864d769b67b610af837ce55d222feaf6a0cafe5fb232786aba"
+      "url": "https://github.com/Sl1ppyKlay/horizon-mirror/releases/download/horizon-build-22a1fe8ff74c99cb8d702f39/horizon-macos-arm64.zip",
+      "sha256": "de0a61701b3d9bfd61af604682c2c964c84760c6cb2a5930a1a3b53d4962f5f2"
     }
   }
 }
