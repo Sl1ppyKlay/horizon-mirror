@@ -844,14 +844,30 @@ Forks can also build a set of pull requests selected by the council or trusted r
 open against main and leave CODEOWNERS paths alone. Each pick keeps its selected head until someone
 picks it again (`/nightly add`).
 
+Before rotating the current Nightly, the live publish job also keeps each verified game archive
+on the existing `sdk-<full commit>` prerelease as `game-<file sha256>-<original name>`. A rerun reuses
+matching files and leaves earlier bytes intact. The SDK's own signed inventory stays unchanged.
+The launcher checks the game against the signed releases list. When a file has left the download
+mirror's storage, the mirror redirects its original URL to that exact asset. Keep these assets
+while their Nightlies are listed, including builds displaced by a second release on the same day.
+
 Every Nightly ships its exact source. Its notes name the commit; `horizon-source.tar.gz` on the release is that
 commit's `git archive`, signed with the builds in `SHA256SUMS`; and `nightly.py keep-source` tags the commit
 `nightly-source/<date>-<short>`. That tag is never pruned, unlike the `nightly/build-*` branch (7 days), because native mods pin a Nightly's commit and the launcher downloads that
 commit's source to build them ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)).
 
-### Published native mod compatibility
+### Published mod reports
 
-See also the [pre-publication catalog check](nightly-mod-check.md) and its proposed Nightly call site.
+On main, a two-minute Blacksmith job records the selected build while the Nightly builds.
+No job depends on this handoff. After the real Nightly workflow succeeds, a separate
+[Published mod report](https://github.com/horizon-rust/horizon/actions/workflows/nightly-mod-report.yml)
+compares all current packages, including Wasm, against the new and previous Nightlies. Find it
+by the Nightly run number. The comparison cannot hold publication or the next release decision.
+Dry runs and unchanged builds skip the comparison. See [catalog results and retries](nightly-mod-check.md)
+for how to interpret failures, uncertain results and excluded game patches. Review two real
+reports before proposing a release gate.
+
+### Published native mod compatibility
 
 Before publication, a read-only job saves the previous Nightly's name and signed SDK index. After a live
 publish, a two-core Blacksmith job checks the signed releases list about every five minutes for up to an
