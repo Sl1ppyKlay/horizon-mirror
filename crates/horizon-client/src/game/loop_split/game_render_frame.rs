@@ -278,11 +278,12 @@ impl Game<'_> {
         {
             return self.render_entry_progress(prepare, &mut pr);
         }
-        let Some(size) = self
-            .renderer
-            .as_ref()
-            .map(|r| [r.config.width, r.config.height])
-        else {
+        let merges_distant =
+            self.streaming.distant_detail.from > 0 || self.streaming.distant_light.from > 0;
+        let Some(size) = self.renderer.as_mut().map(|r| {
+            r.set_distant_merging(merges_distant);
+            [r.config.width, r.config.height]
+        }) else {
             return Ok(false);
         };
         self.blur_regions.begin_frame();
@@ -327,7 +328,7 @@ impl Game<'_> {
                 .get()
                 .map(|at| now.duration_since(at).as_secs_f32() * 1000.0);
             let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
-            let (style, _) = Self::native_loading_overlay_brand(
+            let (style, logo) = Self::native_loading_overlay_brand(
                 self.settings.file.bool("darkMojangStudiosBackground"),
                 gui.width,
                 gui.height,
@@ -379,13 +380,13 @@ impl Game<'_> {
                 self.loading_overlay_preview_finished.set(None);
                 self.loading_overlay_preview_policy.set(None);
                 let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
-                Self::draw_native_loading_overlay(
+                horizon_client::level_loading::draw_loading_overlay_with_style(
                     &mut hud,
                     &self.gui.atlas,
                     "",
                     progress,
-                    self.settings.file.bool("darkMojangStudiosBackground"),
-                    mod_api::LoadingOverlayPhase::Preview,
+                    &style,
+                    &logo,
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
